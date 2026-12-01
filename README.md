@@ -155,3 +155,36 @@ Beispiel-Alert, falls die Hintergrund-Aktualisierung stehen bleibt:
   expr: time() - prometheus_helper_last_refresh_timestamp_seconds > 300
   for: 5m
 ```
+
+## Spring-Boot-Endpunkt analysieren (`spring-client.py`)
+
+`spring-client.py` liest den Prometheus-Endpunkt einer einzelnen Spring-Boot-Anwendung (`/actuator/prometheus`) und sucht nach Ursachen für hohe Cardinality, bevor sie im Prometheus landen.
+
+Die Ausgabe trennt Cardinality-Probleme von Hinweisen zur Metrik-Qualität. Zu den Cardinality-Problemen gehören:
+
+- **Bucket-Bomben (`BUCKETS`).** Das Skript meldet Histogramme mit mehr als `--max-buckets` Buckets (Standard: 30). Typische Ursache ist `management.metrics.distribution.percentiles-histogram`, womit Micrometer bis zu 276 Buckets je Serie erzeugt. Mit `service-level-objectives` oder `minimum-expected-value`/`maximum-expected-value` sinkt die Zahl der Buckets.
+- **Große Metriken (`SERIEN`).** Das Skript meldet Metriken mit mehr als `--max-series` Serien (Standard: 1000) und listet die Zahl der Werte je Label auf. Daran sieht man, welche Labels die Serien vervielfachen, auch wenn keines für sich die Grenze überschreitet.
+- **Label-Bomben (`LABEL`).** Das Skript meldet Labels mit mehr als `--max-label-values` verschiedenen Werten je Metrik (Standard: 100).
+- **IDs als Label (`ID-LABEL`, `ID-WERT`).** Labelnamen wie `user_id`, `session_id`, `trace_id` oder `email` meldet das Skript unabhängig von der Zahl der Werte. In den Werten erkennt es UUIDs, E-Mail-Adressen, Hex-IDs, lange Zahlen, Query-Strings und Zahlen als Pfadsegment (`/orders/4711` statt `/orders/{id}`). Letzteres entsteht meist, wenn ein Client wie `RestTemplate` oder `WebClient` mit fertig zusammengesetzter URL statt URI-Template aufgerufen wird. Ein einzelner Treffer genügt, weil solche Werte mit der Zeit unbegrenzt wachsen.
+- **Lange Labelwerte (`LANGER-WERT`).** Das Skript meldet Labelwerte über `--max-value-length` Zeichen (Standard: 100).
+
+Die Hinweise zur Metrik-Qualität erhöhen die Serienzahl nicht oder nur wenig:
+
+- **`BUCKET-GRENZEN`.** Bei der Mehrheit der Histogramme einer Metrik liegen 99 % der Werte im kleinsten Bucket, oder die Hälfte liegt über der größten Grenze. Die Grenzen passen dann nicht zum Wertebereich, oft wegen einer falschen Einheit. Histogramme mit weniger als 20 Beobachtungen zählen nicht.
+- **`SCHREIBWEISE`.** Labelwerte unterscheiden sich nur in der Groß-/Kleinschreibung (`GET`/`get`), jede Variante ist eine eigene Serie.
+- **`LEERER-WERT`.** Ein Label ist in manchen Serien leer und in anderen gesetzt.
+- **`EINHEIT`.** Der Name enthält eine Nicht-Basiseinheit wie `_ms` oder `_ns`, oder ein Zeitwert wie `latency` hat keine Einheit im Namen.
+- **`COUNTER-NULL`.** Ein Counter mit mehreren Serien steht in allen auf 0. Counter mit nur einer Serie ignoriert das Skript, weil Spring viele davon anlegt (z.B. `tomcat_sessions_rejected_sessions`).
+
+Ob ein Gauge konstant ist oder sich wie ein Counter verhält, lässt sich aus einem einzelnen Abruf nicht erkennen. Das prüft das Skript nicht.
+
+Dazu kommen Ranglisten der Metriken nach Serien, der Histogramme nach Bucket-Serien und der Labels nach Anzahl verschiedener Werte.
+
+```bash
+uv run spring-client.py http://app:8080/actuator/prometheus
+uv run spring-client.py --file metrics.txt             # gespeicherte Ausgabe analysieren, '-' für stdin
+uv run spring-client.py --max-buckets 20 --top-n 10
+uv run spring-client.py --fail-on-findings             # Exit-Code 2 bei Cardinality-Problemen, Hinweise zählen nicht
+```
+
+Die URL kommt aus dem Argument oder aus `SPRING_METRICS_URL`. Zugangsdaten liest das Skript nur aus Umgebungsvariablen bzw. der `.env`, damit sie nicht in der Shell-History landen. Für Basic Auth sind das `SPRING_METRICS_USER`/`SPRING_METRICS_PASSWORD`, `SPRING_METRICS_TOKEN` für Bearer-Token (hat Vorrang), dazu `SPRING_METRICS_VERIFY_SSL` und `SPRING_METRICS_CA_BUNDLE`. `--insecure`, `--ca-file`, `--timeout` und `--env-file` funktionieren wie bei `main.py`.
