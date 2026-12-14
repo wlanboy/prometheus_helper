@@ -224,11 +224,26 @@ def test_mixed_case_and_empty_label_values():
     assert all(f.category == spring_client.HINT for f in analysis.findings)
 
 
-def test_id_label_name():
+def test_id_label_name_with_few_values_is_a_hint():
     text = '# TYPE logins_total counter\nlogins_total{user_id="u1"} 1\n'
     analysis = spring_client.analyze(text)
     assert kinds(analysis) == ["ID-LABEL"]
+    assert analysis.findings[0].category == spring_client.HINT
+
+
+def test_id_label_name_with_many_values_is_cardinality():
+    lines = ["# TYPE logins_total counter"] + [f'logins_total{{user_id="u{i}"}} 1' for i in range(10)]
+    analysis = spring_client.analyze("\n".join(lines) + "\n")
+    assert kinds(analysis) == ["ID-LABEL"]
     assert analysis.findings[0].category == spring_client.CARDINALITY
+
+
+def test_kafka_client_id_is_not_an_id_label():
+    text = (
+        "# TYPE kafka_consumer_fetch_manager_records_lag_max gauge\n"
+        'kafka_consumer_fetch_manager_records_lag_max{client_id="consumer-app-1",kafka_version="3.7.0"} 0\n'
+    )
+    assert spring_client.analyze(text).findings == []
 
 
 @pytest.mark.parametrize(
@@ -263,3 +278,147 @@ def test_fail_on_findings_ignores_hints(monkeypatch, tmp_path):
     path = tmp_path / "metrics.txt"
     path.write_text("# TYPE app_latency gauge\napp_latency 1\n")
     assert run_main(monkeypatch, ["--file", str(path), "--fail-on-findings"]) == 0
+
+
+def test_max_gauge_of_timer_is_not_reported_twice():
+    timer = exposition(histogram("http_server_requests_seconds", "/orders/4711", 3))
+    gauge = (
+        "# TYPE http_server_requests_seconds_max gauge\n"
+        'http_server_requests_seconds_max{method="GET",uri="/orders/4711"} 0.1\n'
+    )
+    analysis = spring_client.analyze(timer + gauge)
+    assert {f.family for f in analysis.findings} == {"http_server_requests_seconds"}
+    assert len(analysis.families) == 2
+
+
+def test_max_gauge_without_timer_is_checked():
+    gauge = '# TYPE queue_size_max gauge\nqueue_size_max{user_id="u1"} 1\n'
+    assert kinds(spring_client.analyze(gauge)) == ["ID-LABEL"]
+
+
+def test_total_series_limit():
+    lines = ["# TYPE g gauge"] + [f'g{{s="v{i}"}} 1' for i in range(30)]
+    text = "\n".join(lines) + "\n"
+    assert kinds(spring_client.analyze(text, max_total_series=30)) == []
+    analysis = spring_client.analyze(text, max_total_series=29)
+    assert kinds(analysis) == ["GESAMT"]
+    assert analysis.findings[0].category == spring_client.CARDINALITY
+
+
+def test_openmetrics_file_is_parsed_with_openmetrics_parser():
+    text = (
+        "# TYPE req counter\n"
+        'req_total{s="x"} 0\n'
+        'req_total{s="y"} 0\n'
+        "# TYPE http_seconds histogram\n"
+        'http_seconds_bucket{le="0.1"} 3 # {trace_id="abc"} 0.05 1700000000.0\n'
+        'http_seconds_bucket{le="+Inf"} 3\n'
+        "http_seconds_count 3\n"
+        "http_seconds_sum 0.1\n"
+        "# EOF\n"
+    )
+    analysis = spring_client.analyze(text)
+    assert [(f.name, f.type) for f in analysis.families] == [("req", "counter"), ("http_seconds", "histogram")]
+    assert kinds(analysis) == ["COUNTER-NULL"]
+
+
+def test_invalid_openmetrics_raises():
+    with pytest.raises(spring_client.MetricsError):
+        spring_client.analyze("kaputt{ 1\n# EOF\n")
+
+
+def test_url_and_file_are_mutually_exclusive(monkeypatch, capsys):
+    assert run_main(monkeypatch, ["http://app/m", "--file", "x.txt"]) == 2
+    assert "not allowed with" in capsys.readouterr().err
+
+
+def write_env(tmp_path, **values) -> str:
+    path = tmp_path / "test.env"
+    path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    return str(path)
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in (
+        "SPRING_METRICS_URL",
+        "SPRING_METRICS_USER",
+        "SPRING_METRICS_PASSWORD",
+        "SPRING_METRICS_TOKEN",
+        "SPRING_METRICS_VERIFY_SSL",
+        "SPRING_METRICS_CA_BUNDLE",
+    ):
+        # Erst setzen, damit monkeypatch die Variable kennt und Werte aus load_dotenv nach dem Test entfernt
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+def source_args(env_file: str, *argv: str):
+    return spring_client.build_parser().parse_args(["--env-file", env_file, *argv])
+
+
+def test_read_source_uses_env_file(monkeypatch, tmp_path, clean_env):
+    env = write_env(
+        tmp_path,
+        SPRING_METRICS_URL="http://app/m",
+        SPRING_METRICS_USER="u",
+        SPRING_METRICS_PASSWORD="p",
+        SPRING_METRICS_VERIFY_SSL="false",
+    )
+    fetch = MagicMock(return_value="x 1\n")
+    monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
+    assert spring_client.read_source(source_args(env, "--timeout", "3")) == "x 1\n"
+    assert fetch.call_args.args == ("http://app/m",)
+    assert fetch.call_args.kwargs == {"user": "u", "password": "p", "token": None, "verify": False, "timeout": 3.0}
+
+
+def test_read_source_url_argument_wins_and_ca_file_is_used(monkeypatch, tmp_path, clean_env):
+    ca = tmp_path / "ca.pem"
+    ca.write_text("ca")
+    env = write_env(tmp_path, SPRING_METRICS_URL="http://env/m", SPRING_METRICS_TOKEN="t")
+    fetch = MagicMock(return_value="")
+    monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
+    spring_client.read_source(source_args(env, "http://arg/m", "--ca-file", str(ca)))
+    assert fetch.call_args.args == ("http://arg/m",)
+    assert fetch.call_args.kwargs["verify"] == str(ca)
+    assert fetch.call_args.kwargs["token"] == "t"
+
+
+def test_read_source_insecure_overrides_ca_file(monkeypatch, tmp_path, clean_env):
+    env = write_env(tmp_path, SPRING_METRICS_URL="http://app/m", SPRING_METRICS_CA_BUNDLE="/nicht/da.pem")
+    fetch = MagicMock(return_value="")
+    monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
+    spring_client.read_source(source_args(env, "--insecure"))
+    assert fetch.call_args.kwargs["verify"] is False
+
+
+def test_read_source_missing_ca_bundle(tmp_path, clean_env):
+    env = write_env(tmp_path, SPRING_METRICS_URL="http://app/m", SPRING_METRICS_CA_BUNDLE="/nicht/da.pem")
+    with pytest.raises(spring_client.MetricsError, match="CA-Bundle"):
+        spring_client.read_source(source_args(env))
+
+
+@pytest.mark.parametrize("variable", ["SPRING_METRICS_USER", "SPRING_METRICS_PASSWORD"])
+def test_read_source_requires_user_and_password_together(tmp_path, clean_env, variable):
+    env = write_env(tmp_path, SPRING_METRICS_URL="http://app/m", **{variable: "x"})
+    with pytest.raises(spring_client.MetricsError, match="beide gesetzt"):
+        spring_client.read_source(source_args(env))
+
+
+def test_read_source_token_without_password_is_fine(monkeypatch, tmp_path, clean_env):
+    env = write_env(tmp_path, SPRING_METRICS_URL="http://app/m", SPRING_METRICS_USER="u", SPRING_METRICS_TOKEN="t")
+    fetch = MagicMock(return_value="")
+    monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
+    spring_client.read_source(source_args(env))
+    assert fetch.call_args.kwargs["token"] == "t"
+
+
+def test_default_env_file_is_searched_from_cwd(monkeypatch, tmp_path, clean_env):
+    (tmp_path / ".env").write_text("SPRING_METRICS_URL=http://cwd/m\n")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    fetch = MagicMock(return_value="")
+    monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
+    spring_client.read_source(spring_client.build_parser().parse_args([]))
+    assert fetch.call_args.args == ("http://cwd/m",)

@@ -20,7 +20,10 @@ from dataclasses import dataclass, field
 
 import requests
 import urllib3
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
+from prometheus_client.openmetrics.parser import (
+    text_string_to_metric_families as parse_openmetrics,
+)
 from prometheus_client.parser import text_string_to_metric_families
 
 from main import (
@@ -36,6 +39,9 @@ DEFAULT_MAX_BUCKETS = 30
 DEFAULT_MAX_LABEL_VALUES = 100
 DEFAULT_MAX_FAMILY_SERIES = 1000
 DEFAULT_MAX_VALUE_LENGTH = 100
+DEFAULT_MAX_TOTAL_SERIES = 10000
+# Ab so vielen Werten zaehlt ein ID-Label als Cardinality-Problem, darunter nur als Hinweis
+ID_LABEL_MIN_VALUES = 10
 EXAMPLE_COUNT = 3
 # Unter so vielen Beobachtungen sagt die Verteilung auf die Buckets noch nichts aus
 MIN_OBSERVATIONS = 20
@@ -49,6 +55,10 @@ STRUCTURAL_LABELS = {"le", "quantile"}
 
 # Text-Format 0.0.4 erzwingen: Spring liefert sonst je nach Accept-Header OpenMetrics
 ACCEPT_HEADER = "text/plain;version=0.0.4;q=1.0,*/*;q=0.1"
+OPENMETRICS_EOF = "# EOF"
+
+# Micrometer legt zu jedem Timer und DistributionSummary eine Gauge <name>_max mit denselben Labels an
+MAX_SUFFIX = "_max"
 
 _ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("UUID", re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")),
@@ -61,9 +71,10 @@ _ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("lange Zahl", re.compile(r"^\d{6,}$")),
 )
 
-# Labelnamen, deren Werte pro Benutzer, Anfrage oder Vorgang neu entstehen
+# Labelnamen, deren Werte pro Benutzer, Anfrage oder Vorgang neu entstehen. client_id fehlt bewusst:
+# Kafka-Metriken tragen es immer, mit einem fest konfigurierten Namen wie consumer-app-1
 _ID_LABEL_NAME = re.compile(
-    r"(^|_)((user|session|request|trace|span|customer|order|account|transaction|correlation|client)_?id"
+    r"(^|_)((user|session|request|trace|span|customer|order|account|transaction|correlation)_?id"
     r"|email|e_mail|username|user_name|ip|ip_address|remote_addr)$",
     re.IGNORECASE,
 )
@@ -159,9 +170,15 @@ def series_key(labels: dict[str, str]) -> SeriesKey:
     return tuple(sorted((k, v) for k, v in labels.items() if k not in STRUCTURAL_LABELS))
 
 
+def is_openmetrics(text: str) -> bool:
+    return text.rstrip().endswith(OPENMETRICS_EOF)
+
+
 def parse_families(text: str, max_value_length: int = DEFAULT_MAX_VALUE_LENGTH) -> list[FamilyStats]:
+    # Gespeicherte Dateien koennen OpenMetrics sein, dort zerlegt der 0.0.4-Parser Counter in zwei Metriken
+    parser = parse_openmetrics if is_openmetrics(text) else text_string_to_metric_families
     try:
-        parsed = list(text_string_to_metric_families(text))
+        parsed = list(parser(text))
     except (ValueError, TypeError, IndexError) as exc:
         raise MetricsError(f"Antwort ist kein gueltiges Prometheus-Textformat: {exc}") from exc
 
@@ -243,12 +260,14 @@ def check_cardinality(
                 )
             )
         if _ID_LABEL_NAME.search(label.name):
+            # Mit wenigen Werten kann das Label auch fest konfiguriert sein, erst viele Werte belegen das Wachstum
             findings.append(
                 Finding(
                     "ID-LABEL",
                     family.name,
                     f"Label '{label.name}' enthaelt dem Namen nach IDs ({len(label.values)} Werte bisher), "
                     "die Zahl der Werte waechst mit jedem neuen Nutzer bzw. Vorgang",
+                    CARDINALITY if len(label.values) >= ID_LABEL_MIN_VALUES else HINT,
                 )
             )
         for category, count in label.suspicious_counts.most_common():
@@ -386,14 +405,43 @@ def check_counter_zero(family: FamilyStats) -> list[Finding]:
     return []
 
 
+def companion_max_families(families: list[FamilyStats]) -> set[str]:
+    """Namen der <name>_max-Gauges, deren Timer bzw. Summary <name> ebenfalls vorhanden ist."""
+    names = {family.name for family in families}
+    return {
+        family.name
+        for family in families
+        if family.name.endswith(MAX_SUFFIX) and family.name.removesuffix(MAX_SUFFIX) in names
+    }
+
+
+def check_total_series(families: list[FamilyStats], max_total_series: int) -> list[Finding]:
+    total = sum(family.sample_count for family in families)
+    if total <= max_total_series:
+        return []
+    return [
+        Finding(
+            "GESAMT",
+            "(alle Metriken)",
+            f"{total} Serien am Endpunkt (Grenze {max_total_series}). Die Ranglisten zeigen, "
+            "welche Metriken den groessten Anteil haben",
+        )
+    ]
+
+
 def find_problems(
     families: list[FamilyStats],
     max_buckets: int = DEFAULT_MAX_BUCKETS,
     max_label_values: int = DEFAULT_MAX_LABEL_VALUES,
     max_family_series: int = DEFAULT_MAX_FAMILY_SERIES,
+    max_total_series: int = DEFAULT_MAX_TOTAL_SERIES,
 ) -> list[Finding]:
-    findings: list[Finding] = []
+    findings = check_total_series(families, max_total_series)
+    # Die _max-Gauge hat dieselben Labels wie ihr Timer, jeder Fund stuende sonst doppelt im Bericht
+    companions = companion_max_families(families)
     for family in families:
+        if family.name in companions:
+            continue
         findings += check_cardinality(family, max_buckets, max_label_values, max_family_series)
         findings += check_bucket_ranges(family)
         findings += check_label_quality(family)
@@ -408,10 +456,15 @@ def analyze(
     max_label_values: int = DEFAULT_MAX_LABEL_VALUES,
     max_family_series: int = DEFAULT_MAX_FAMILY_SERIES,
     max_value_length: int = DEFAULT_MAX_VALUE_LENGTH,
+    max_total_series: int = DEFAULT_MAX_TOTAL_SERIES,
 ) -> Analysis:
     families = parse_families(text, max_value_length=max_value_length)
     findings = find_problems(
-        families, max_buckets=max_buckets, max_label_values=max_label_values, max_family_series=max_family_series
+        families,
+        max_buckets=max_buckets,
+        max_label_values=max_label_values,
+        max_family_series=max_family_series,
+        max_total_series=max_total_series,
     )
     return Analysis(families=families, findings=findings)
 
@@ -455,19 +508,25 @@ def read_source(args: argparse.Namespace) -> str:
         except OSError as exc:
             raise MetricsError(f"Datei {args.file} nicht lesbar: {exc}") from exc
 
-    load_dotenv(dotenv_path=args.env_file) if args.env_file else load_dotenv()
+    load_dotenv(dotenv_path=args.env_file or find_dotenv(usecwd=True))
     url = args.url or os.getenv("SPRING_METRICS_URL")
     if not url:
         raise MetricsError("Keine URL angegeben (Argument, SPRING_METRICS_URL oder --file).")
+    user = os.getenv("SPRING_METRICS_USER") or None
+    password = os.getenv("SPRING_METRICS_PASSWORD") or None
+    token = os.getenv("SPRING_METRICS_TOKEN") or None
+    # Ohne diese Pruefung liefe der Abruf ohne Auth und endete in einem irrefuehrenden HTTP 401
+    if not token and bool(user) != bool(password):
+        raise MetricsError("SPRING_METRICS_USER und SPRING_METRICS_PASSWORD muessen beide gesetzt sein.")
     verify_ssl = False if args.insecure else str_to_bool(os.getenv("SPRING_METRICS_VERIFY_SSL", "true"))
     ca_bundle = args.ca_file or os.getenv("SPRING_METRICS_CA_BUNDLE") or None
     if verify_ssl and ca_bundle and not os.path.isfile(ca_bundle):
         raise MetricsError(f"CA-Bundle {ca_bundle} existiert nicht.")
     return fetch_metrics(
         url,
-        user=os.getenv("SPRING_METRICS_USER"),
-        password=os.getenv("SPRING_METRICS_PASSWORD"),
-        token=os.getenv("SPRING_METRICS_TOKEN") or None,
+        user=user,
+        password=password,
+        token=token,
         verify=ca_bundle if verify_ssl and ca_bundle else verify_ssl,
         timeout=args.timeout,
     )
@@ -513,11 +572,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Analysiert den Prometheus-Endpunkt einer Spring-Boot-Anwendung auf Bucket- und Label-Bomben."
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "url", nargs="?", help="URL des Endpunkts, z.B. http://app:8080/actuator/prometheus (Standard: SPRING_METRICS_URL)"
     )
-    parser.add_argument("--file", help="Metriken aus einer Datei lesen statt per HTTP ('-' fuer stdin)")
-    parser.add_argument("--env-file", help="Pfad zu einer .env-Datei (Standard: .env im aktuellen Verzeichnis)")
+    source.add_argument(
+        "--file", help="Metriken aus einer Datei lesen statt per HTTP ('-' fuer stdin, 0.0.4 oder OpenMetrics)"
+    )
+    parser.add_argument(
+        "--env-file",
+        help="Pfad zu einer .env-Datei (Standard: .env im aktuellen Verzeichnis oder einem uebergeordneten)",
+    )
     parser.add_argument("--insecure", action="store_true", help="SSL-Zertifikatspruefung deaktivieren")
     parser.add_argument("--ca-file", help="CA-Bundle fuer die Zertifikatspruefung (ueberschreibt SPRING_METRICS_CA_BUNDLE)")
     parser.add_argument(
@@ -551,6 +616,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Auffaellig ab dieser Laenge eines Labelwerts (Standard: {DEFAULT_MAX_VALUE_LENGTH})",
     )
     parser.add_argument(
+        "--max-total-series",
+        type=positive_int,
+        default=DEFAULT_MAX_TOTAL_SERIES,
+        help=f"Auffaellig ab so vielen Serien am gesamten Endpunkt (Standard: {DEFAULT_MAX_TOTAL_SERIES})",
+    )
+    parser.add_argument(
         "--top-n",
         type=positive_int,
         default=DEFAULT_TOP_N,
@@ -573,6 +644,7 @@ def main() -> None:
             max_label_values=args.max_label_values,
             max_family_series=args.max_series,
             max_value_length=args.max_value_length,
+            max_total_series=args.max_total_series,
         )
     except MetricsError as exc:
         print(f"Fehler: {exc}", file=sys.stderr)

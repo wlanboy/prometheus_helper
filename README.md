@@ -34,6 +34,8 @@ Die Zugangsdaten werden über Umgebungsvariablen bzw. eine `.env`-Datei bereitge
 cp .env.example .env
 ```
 
+Die Skripte suchen die `.env` im aktuellen Verzeichnis und, falls dort keine liegt, in den übergeordneten Verzeichnissen. Mit `--env-file` lässt sich eine andere Datei angeben.
+
 Anschließend in der `.env` anpassen:
 
 | Variable | Pflicht | Beschreibung |
@@ -162,10 +164,12 @@ Beispiel-Alert, falls die Hintergrund-Aktualisierung stehen bleibt:
 
 Die Ausgabe trennt Cardinality-Probleme von Hinweisen zur Metrik-Qualität. Zu den Cardinality-Problemen gehören:
 
+- **Zu viele Serien insgesamt (`GESAMT`).** Das Skript meldet Endpunkte mit mehr als `--max-total-series` Serien (Standard: 10000). Das fällt auch dann auf, wenn keine einzelne Metrik ihre Grenze überschreitet.
+
 - **Bucket-Bomben (`BUCKETS`).** Das Skript meldet Histogramme mit mehr als `--max-buckets` Buckets (Standard: 30). Typische Ursache ist `management.metrics.distribution.percentiles-histogram`, womit Micrometer bis zu 276 Buckets je Serie erzeugt. Mit `service-level-objectives` oder `minimum-expected-value`/`maximum-expected-value` sinkt die Zahl der Buckets.
 - **Große Metriken (`SERIEN`).** Das Skript meldet Metriken mit mehr als `--max-series` Serien (Standard: 1000) und listet die Zahl der Werte je Label auf. Daran sieht man, welche Labels die Serien vervielfachen, auch wenn keines für sich die Grenze überschreitet.
 - **Label-Bomben (`LABEL`).** Das Skript meldet Labels mit mehr als `--max-label-values` verschiedenen Werten je Metrik (Standard: 100).
-- **IDs als Label (`ID-LABEL`, `ID-WERT`).** Labelnamen wie `user_id`, `session_id`, `trace_id` oder `email` meldet das Skript unabhängig von der Zahl der Werte. In den Werten erkennt es UUIDs, E-Mail-Adressen, Hex-IDs, lange Zahlen, Query-Strings und Zahlen als Pfadsegment (`/orders/4711` statt `/orders/{id}`). Letzteres entsteht meist, wenn ein Client wie `RestTemplate` oder `WebClient` mit fertig zusammengesetzter URL statt URI-Template aufgerufen wird. Ein einzelner Treffer genügt, weil solche Werte mit der Zeit unbegrenzt wachsen.
+- **IDs als Label (`ID-LABEL`, `ID-WERT`).** Labelnamen wie `user_id`, `session_id`, `trace_id` oder `email` meldet das Skript ab 10 Werten als Cardinality-Problem, darunter als Hinweis. `client_id` gehört nicht dazu, weil Kafka-Metriken dieses Label immer haben und es dort einen fest konfigurierten Namen enthält. In den Werten erkennt es UUIDs, E-Mail-Adressen, Hex-IDs, lange Zahlen, Query-Strings und Zahlen als Pfadsegment (`/orders/4711` statt `/orders/{id}`). Letzteres entsteht meist, wenn ein Client wie `RestTemplate` oder `WebClient` mit fertig zusammengesetzter URL statt URI-Template aufgerufen wird. Ein einzelner Treffer genügt, weil solche Werte mit der Zeit unbegrenzt wachsen.
 - **Lange Labelwerte (`LANGER-WERT`).** Das Skript meldet Labelwerte über `--max-value-length` Zeichen (Standard: 100).
 
 Die Hinweise zur Metrik-Qualität erhöhen die Serienzahl nicht oder nur wenig:
@@ -180,11 +184,23 @@ Ob ein Gauge konstant ist oder sich wie ein Counter verhält, lässt sich aus ei
 
 Dazu kommen Ranglisten der Metriken nach Serien, der Histogramme nach Bucket-Serien und der Labels nach Anzahl verschiedener Werte.
 
+Zu jedem Timer legt Micrometer eine Gauge `<name>_max` mit denselben Labels an, etwa `http_server_requests_seconds_max`. Damit Funde nicht doppelt erscheinen, prüft das Skript diese Gauge nicht, wenn der zugehörige Timer am Endpunkt vorhanden ist. In den Ranglisten taucht sie weiterhin auf.
+
 ```bash
 uv run spring-client.py http://app:8080/actuator/prometheus
 uv run spring-client.py --file metrics.txt             # gespeicherte Ausgabe analysieren, '-' für stdin
+uv run spring-client.py --max-total-series 5000
 uv run spring-client.py --max-buckets 20 --top-n 10
 uv run spring-client.py --fail-on-findings             # Exit-Code 2 bei Cardinality-Problemen, Hinweise zählen nicht
 ```
 
-Die URL kommt aus dem Argument oder aus `SPRING_METRICS_URL`. Zugangsdaten liest das Skript nur aus Umgebungsvariablen bzw. der `.env`, damit sie nicht in der Shell-History landen. Für Basic Auth sind das `SPRING_METRICS_USER`/`SPRING_METRICS_PASSWORD`, `SPRING_METRICS_TOKEN` für Bearer-Token (hat Vorrang), dazu `SPRING_METRICS_VERIFY_SSL` und `SPRING_METRICS_CA_BUNDLE`. `--insecure`, `--ca-file`, `--timeout` und `--env-file` funktionieren wie bei `main.py`.
+Die URL kommt aus dem Argument oder aus `SPRING_METRICS_URL`. Zugangsdaten liest das Skript nur aus Umgebungsvariablen bzw. der `.env`, damit sie nicht in der Shell-History landen. Für Basic Auth sind das `SPRING_METRICS_USER`/`SPRING_METRICS_PASSWORD`, `SPRING_METRICS_TOKEN` für Bearer-Token (hat Vorrang), dazu `SPRING_METRICS_VERIFY_SSL` und `SPRING_METRICS_CA_BUNDLE`. Ist nur eine der beiden Basic-Auth-Variablen gesetzt, bricht das Skript mit einer Fehlermeldung ab. `--insecure`, `--ca-file`, `--timeout` und `--env-file` funktionieren wie bei `main.py`.
+
+Eine URL und `--file` schließen sich gegenseitig aus. Dateien dürfen im Textformat 0.0.4 oder in OpenMetrics vorliegen. OpenMetrics erkennt das Skript an der abschließenden Zeile `# EOF`.
+
+Im Docker-Image liegt das Skript neben `server.py`. Weil das Image standardmäßig `server.py` startet, braucht der Aufruf `--entrypoint python`:
+
+```bash
+docker run --rm --entrypoint python -e SPRING_METRICS_TOKEN \
+  wlanboy/prometheus-helper spring-client.py http://app:8080/actuator/prometheus
+```
