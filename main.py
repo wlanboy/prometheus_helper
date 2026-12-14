@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import requests
 import urllib3
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 
 class TargetKey(NamedTuple):
@@ -567,7 +567,7 @@ def str_to_bool(value: str) -> bool:
 
 
 def load_config(env_file: str | None) -> PrometheusConfig:
-    load_dotenv(dotenv_path=env_file) if env_file else load_dotenv()
+    load_dotenv(dotenv_path=env_file or find_dotenv(usecwd=True))
 
     url = os.getenv("PROMETHEUS_URL")
     if not url:
@@ -610,7 +610,7 @@ def exit_with_error(exc: PrometheusError) -> None:
 
 
 def add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--env-file", help="Pfad zu einer .env-Datei (Standard: .env im aktuellen Verzeichnis)")
+    parser.add_argument("--env-file", help="Pfad zu einer .env-Datei (Standard: .env im aktuellen Verzeichnis oder einem uebergeordneten)")
     parser.add_argument(
         "--insecure",
         action="store_true",
