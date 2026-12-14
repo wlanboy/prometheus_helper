@@ -4,7 +4,7 @@ certifi==2026.11.20
     # via requests
 charset-normalizer==3.5.3
     # via requests
-idna==3.20
+idna==3.22
     # via requests
 prometheus-client==0.26.0
     # via prometheus-helper
