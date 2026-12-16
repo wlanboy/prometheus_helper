@@ -116,6 +116,13 @@ class TestCollector:
         assert metrics["prometheus_helper_target_info"] == {("alloy", "r1", "remote_write"): 1.0}
         assert metrics["prometheus_helper_target_up"] == {}
 
+    def test_unknown_health_has_no_up_metric(self):
+        client = FakeClient(targets=[{"labels": {"job": "node", "instance": "h3"}, "health": "unknown"}])
+        metrics = collect(client)
+        assert metrics["prometheus_helper_target_info"] == {("node", "h3", "scrape"): 1.0}
+        assert metrics["prometheus_helper_target_up"] == {}
+        assert metrics["prometheus_helper_target_last_scrape_error"] == {("node", "h3"): 0.0}
+
     def test_tsdb_metrics_skip_non_numeric_and_respect_top_n(self):
         metrics = collect(healthy_client())
 
@@ -252,13 +259,16 @@ class TestCollector:
 
 
 class TestCachingCollector:
-    def test_empty_before_first_refresh(self):
+    def test_before_first_refresh_reports_start_time(self):
         client = healthy_client()
+        before = time.time()
         cached = CachingCollector(PrometheusHelperCollector(client), interval=30)
 
         metrics = collect(None, collector=cached)
 
-        assert metrics == {"prometheus_helper_last_refresh_timestamp_seconds": {}}
+        # Startzeitpunkt statt fehlendem Wert, damit time() - Wert auch ohne ersten Refresh waechst
+        assert list(metrics) == ["prometheus_helper_last_refresh_timestamp_seconds"]
+        assert before <= metrics["prometheus_helper_last_refresh_timestamp_seconds"][()] <= time.time()
         assert client.queries == []
 
     def test_serves_snapshot_without_new_queries(self):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import signal
 import sys
 import threading
 import time
@@ -175,7 +176,9 @@ class PrometheusHelperCollector:
                 continue
             seen.add(tuple(key))
             target_info.add_metric([*key, s.source], 1.0)
-            if s.health != "n/a":
+            # n/a: Remote-Write-Target ohne up-Serie; unknown: Target noch nicht gescrapt (z.B. direkt nach
+            # einem Reload). Ein Wert 0 wuerde hier faelschlich "down" melden
+            if s.health not in ("n/a", "unknown"):
                 target_up.add_metric(key, 1.0 if s.health == "up" else 0.0)
             if s.label_count is not None:
                 target_labels.add_metric(key, s.label_count)
@@ -323,7 +326,8 @@ class CachingCollector:
         self.inner = inner
         self.interval = interval
         self._families: list = []
-        self._last_refresh: float | None = None
+        # Startet mit dem Startzeitpunkt, damit ein Stale-Alert auch greift, wenn der erste Refresh nie fertig wird
+        self._last_refresh = time.time()
         self._stop = threading.Event()
 
     def describe(self):
@@ -356,10 +360,10 @@ class CachingCollector:
         yield from self._families
         last_refresh = GaugeMetricFamily(
             "prometheus_helper_last_refresh_timestamp_seconds",
-            "Zeitpunkt der letzten abgeschlossenen Aktualisierung als Unix-Timestamp (Alter: time() - Wert)",
+            "Zeitpunkt der letzten abgeschlossenen Aktualisierung als Unix-Timestamp, vor der ersten der "
+            "Startzeitpunkt (Alter: time() - Wert)",
         )
-        if self._last_refresh is not None:
-            last_refresh.add_metric([], self._last_refresh)
+        last_refresh.add_metric([], self._last_refresh)
         yield last_refresh
 
 
@@ -394,6 +398,10 @@ def main() -> None:
     args = parser.parse_args()
 
     client = create_client_or_exit(args)
+
+    # Als PID 1 im Container ignoriert der Kernel SIGTERM ohne eigenen Handler. Kubernetes schickt SIGTERM
+    # unabhaengig von STOPSIGNAL und wuerde sonst bis zum SIGKILL nach der Grace-Period warten
+    signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
 
     collector = PrometheusHelperCollector(client, top_n=args.top_n, key_labels=tuple(dict.fromkeys(args.key_labels)))
     if args.refresh_interval > 0:

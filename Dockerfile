@@ -45,9 +45,6 @@ USER appuser
 
 EXPOSE 9877
 
-# server.py beendet sich bei KeyboardInterrupt sauber; SIGTERM hätte als PID 1 keinen Handler
-STOPSIGNAL SIGINT
-
 # Konfiguration per Environment (PROMETHEUS_URL, ...), weitere Optionen als Argumente an docker run anhängen.
 # spring-client.py: docker run --entrypoint python <image> spring-client.py <url>
 ENTRYPOINT ["python", "server.py"]

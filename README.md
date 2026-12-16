@@ -118,7 +118,7 @@ Bereitgestellte Metriken:
 | Metrik | Beschreibung |
 |---|---|
 | `prometheus_helper_target_info{job,instance,source}` | Herkunft des Targets (`scrape` oder `remote_write`), Wert immer 1 |
-| `prometheus_helper_target_up{job,instance}` | 1 = Target-Health `up`, sonst 0 |
+| `prometheus_helper_target_up{job,instance}` | 1 = Target-Health `up`, sonst 0. Fehlt, solange ein Target noch nicht gescrapt wurde (Health `unknown`), und bei Remote-Write-Targets ohne `up`-Serie |
 | `prometheus_helper_target_label_count{job,instance}` | Anzahl der Target-Labels nach dem Relabeling |
 | `prometheus_helper_target_discovered_label_count{job,instance}` | Anzahl der Target-Labels vor dem Relabeling (`discoveredLabels`) |
 | `prometheus_helper_target_relabel_dropped_labels{job,instance}` | Durch Relabeling entfernte Labels (`discoveredLabels` - `labels`) |
@@ -140,7 +140,7 @@ Bereitgestellte Metriken:
 | `prometheus_helper_runtime_storage_retention_seconds` | Konfigurierte Storage-Retention in Sekunden (aus `storageRetention`, z. B. `15d`) |
 | `prometheus_helper_scrape_success{section}` | 1 wenn die Abfrage des Abschnitts (`targets`, `tsdb`, `runtime`) vollständig erfolgreich war, sonst 0 – auch bei Teilfehlern wie gestörter Query-API |
 | `prometheus_helper_scrape_duration_seconds{section}` | Dauer der Abfrage je Abschnitt in Sekunden |
-| `prometheus_helper_last_refresh_timestamp_seconds` | Zeitpunkt der letzten Hintergrund-Aktualisierung als Unix-Timestamp (nur mit `--refresh-interval` > 0) |
+| `prometheus_helper_last_refresh_timestamp_seconds` | Zeitpunkt der letzten Hintergrund-Aktualisierung als Unix-Timestamp, vor der ersten der Startzeitpunkt des Helpers (nur mit `--refresh-interval` > 0) |
 
 Beispiel-Alert, der anschlägt, wenn der Helper den Ziel-Prometheus nicht (vollständig) abfragen kann:
 
@@ -150,7 +150,7 @@ Beispiel-Alert, der anschlägt, wenn der Helper den Ziel-Prometheus nicht (volls
   for: 5m
 ```
 
-Beispiel-Alert, falls die Hintergrund-Aktualisierung stehen bleibt:
+Beispiel-Alert, falls die Hintergrund-Aktualisierung stehen bleibt. Er greift auch, wenn schon die erste Aktualisierung nach dem Start nicht fertig wird:
 
 ```yaml
 - alert: PrometheusHelperStale
