@@ -59,6 +59,8 @@ OPENMETRICS_EOF = "# EOF"
 
 # Micrometer legt zu jedem Timer und DistributionSummary eine Gauge <name>_max mit denselben Labels an
 MAX_SUFFIX = "_max"
+# Micrometer exportiert Timer und DistributionSummary je nach Histogramm-Einstellung als einen dieser Typen
+TIMER_TYPES = {"histogram", "summary"}
 
 _ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("UUID", re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")),
@@ -113,7 +115,8 @@ class LabelStats:
     suspicious: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     suspicious_counts: Counter[str] = field(default_factory=Counter)
     long_values: int = 0
-    empty_series: int = 0
+    # Serien ohne le/quantile, damit ein Histogramm mit Buckets, _count und _sum nur einmal zaehlt
+    empty_series: set[SeriesKey] = field(default_factory=set)
 
 
 @dataclass
@@ -205,7 +208,7 @@ def parse_families(text: str, max_value_length: int = DEFAULT_MAX_VALUE_LENGTH) 
                     continue
                 label_stats = stats.labels.setdefault(label, LabelStats(name=label))
                 if value == "":
-                    label_stats.empty_series += 1
+                    label_stats.empty_series.add(series_key(sample.labels))
                 if value in label_stats.values:
                     continue
                 label_stats.values.add(value)
@@ -270,6 +273,9 @@ def check_cardinality(
                     CARDINALITY if len(label.values) >= ID_LABEL_MIN_VALUES else HINT,
                 )
             )
+        # Ein einziger Wert ist meist fest konfiguriert (Git-SHA in build_info, Instanz-UUID), erst ein
+        # zweiter Wert deutet darauf hin, dass das Label mit jeder Anfrage bzw. jedem Vorgang waechst
+        id_category = CARDINALITY if len(label.values) > 1 else HINT
         for category, count in label.suspicious_counts.most_common():
             examples = ", ".join(repr(v) for v in label.suspicious[category])
             findings.append(
@@ -277,6 +283,7 @@ def check_cardinality(
                     "ID-WERT",
                     family.name,
                     f"Label '{label.name}': {count} Wert(e) mit {category}, z.B. {examples}",
+                    id_category,
                 )
             )
         if label.long_values:
@@ -365,7 +372,7 @@ def check_label_quality(family: FamilyStats) -> list[Finding]:
                 Finding(
                     "LEERER-WERT",
                     family.name,
-                    f"Label '{label.name}' ist in {label.empty_series} Serie(n) leer, in anderen gesetzt. "
+                    f"Label '{label.name}' ist in {len(label.empty_series)} Serie(n) leer, in anderen gesetzt. "
                     "Prometheus behandelt ein leeres Label wie ein fehlendes",
                     HINT,
                 )
@@ -375,7 +382,8 @@ def check_label_quality(family: FamilyStats) -> list[Finding]:
 
 def check_unit(family: FamilyStats) -> list[Finding]:
     parts = set(family.name.lower().split("_"))
-    for part in parts & NON_BASE_UNITS.keys():
+    # sorted, damit bei mehreren Einheiten im Namen immer dieselbe gemeldet wird
+    for part in sorted(parts & NON_BASE_UNITS.keys()):
         return [
             Finding(
                 "EINHEIT",
@@ -407,11 +415,13 @@ def check_counter_zero(family: FamilyStats) -> list[Finding]:
 
 def companion_max_families(families: list[FamilyStats]) -> set[str]:
     """Namen der <name>_max-Gauges, deren Timer bzw. Summary <name> ebenfalls vorhanden ist."""
-    names = {family.name for family in families}
+    # Nur Histogramme und Summaries: der Parser kuerzt Counter um _total, sonst fiele eine eigene Gauge
+    # foo_max neben einem Counter foo_total faelschlich unter die Ausnahme
+    timers = {family.name for family in families if family.type in TIMER_TYPES}
     return {
         family.name
         for family in families
-        if family.name.endswith(MAX_SUFFIX) and family.name.removesuffix(MAX_SUFFIX) in names
+        if family.name.endswith(MAX_SUFFIX) and family.name.removesuffix(MAX_SUFFIX) in timers
     }
 
 

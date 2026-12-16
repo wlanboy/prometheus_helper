@@ -171,7 +171,12 @@ def run_main(monkeypatch, argv):
 
 def test_main_reads_file_and_fails_on_findings(monkeypatch, tmp_path, capsys):
     path = tmp_path / "metrics.txt"
-    path.write_text(exposition(histogram("http_server_requests_seconds", "/users/42", 3)))
+    path.write_text(
+        exposition(
+            histogram("http_server_requests_seconds", "/users/42", 3),
+            histogram("http_server_requests_seconds", "/users/43", 3),
+        )
+    )
     assert run_main(monkeypatch, ["--file", str(path)]) == 0
     assert run_main(monkeypatch, ["--file", str(path), "--fail-on-findings"]) == spring_client.EXIT_FAIL_ON
     out = capsys.readouterr().out
@@ -224,6 +229,30 @@ def test_mixed_case_and_empty_label_values():
     assert all(f.category == spring_client.HINT for f in analysis.findings)
 
 
+def test_empty_label_counts_histogram_once():
+    text = exposition(
+        histogram("http_server_requests_seconds", "", 5),
+        histogram("http_server_requests_seconds", "/a", 5),
+    )
+    findings = [f for f in spring_client.analyze(text).findings if f.kind == "LEERER-WERT"]
+    assert len(findings) == 1
+    assert "in 1 Serie(n) leer" in findings[0].message
+
+
+def test_single_id_value_is_a_hint():
+    text = '# TYPE build_info gauge\nbuild_info{commit="3f9a2c1d8e7b6a5f4e3d2c1b0a9f8e7d6c5b4a39"} 1\n'
+    analysis = spring_client.analyze(text)
+    assert kinds(analysis) == ["ID-WERT"]
+    assert analysis.findings[0].category == spring_client.HINT
+
+
+def test_several_id_values_are_cardinality():
+    text = '# TYPE req_total counter\nreq_total{uri="/users/1"} 1\nreq_total{uri="/users/2"} 1\n'
+    analysis = spring_client.analyze(text)
+    assert kinds(analysis) == ["ID-WERT"]
+    assert analysis.findings[0].category == spring_client.CARDINALITY
+
+
 def test_id_label_name_with_few_values_is_a_hint():
     text = '# TYPE logins_total counter\nlogins_total{user_id="u1"} 1\n'
     analysis = spring_client.analyze(text)
@@ -261,6 +290,11 @@ def test_unit_check(name, expected):
     assert kinds(spring_client.analyze(text)) == expected
 
 
+def test_unit_check_is_deterministic_with_several_units():
+    text = "# TYPE copy_ms_ns gauge\ncopy_ms_ns 1\n"
+    assert "Einheit 'ms'" in spring_client.analyze(text).findings[0].message
+
+
 def test_counter_never_incremented_needs_several_series():
     single = "# TYPE a_total counter\na_total 0\n"
     several = '# TYPE b_total counter\nb_total{s="x"} 0\nb_total{s="y"} 0\n'
@@ -294,6 +328,24 @@ def test_max_gauge_of_timer_is_not_reported_twice():
 def test_max_gauge_without_timer_is_checked():
     gauge = '# TYPE queue_size_max gauge\nqueue_size_max{user_id="u1"} 1\n'
     assert kinds(spring_client.analyze(gauge)) == ["ID-LABEL"]
+
+
+def test_max_gauge_next_to_counter_is_checked():
+    text = (
+        "# TYPE queue_size_total counter\nqueue_size_total 1\n"
+        '# TYPE queue_size_max gauge\nqueue_size_max{user_id="u1"} 1\n'
+    )
+    analysis = spring_client.analyze(text)
+    assert [(f.kind, f.family) for f in analysis.findings] == [("ID-LABEL", "queue_size_max")]
+
+
+def test_max_gauge_of_summary_is_skipped():
+    text = (
+        "# TYPE task_seconds summary\n"
+        'task_seconds_count{user_id="u1"} 1\ntask_seconds_sum{user_id="u1"} 0.1\n'
+        '# TYPE task_seconds_max gauge\ntask_seconds_max{user_id="u1"} 0.1\n'
+    )
+    assert {f.family for f in spring_client.analyze(text).findings} == {"task_seconds"}
 
 
 def test_total_series_limit():
