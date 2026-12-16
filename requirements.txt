@@ -6,11 +6,11 @@ charset-normalizer==3.5.3
     # via requests
 idna==3.22
     # via requests
-prometheus-client==0.26.0
+prometheus-client==0.27.0
     # via prometheus-helper
 python-dotenv==1.2.4
     # via prometheus-helper
 requests==2.34.2
     # via prometheus-helper
-urllib3==2.8.0
+urllib3==2.8.1
     # via requests
