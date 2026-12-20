@@ -204,3 +204,20 @@ Im Docker-Image liegt das Skript neben `server.py`. Weil das Image standardmäß
 docker run --rm --entrypoint python -e SPRING_METRICS_TOKEN \
   wlanboy/prometheus-helper spring-client.py http://app:8080/actuator/prometheus
 ```
+
+## Dokumentation
+
+Jeder Aspekt hat eine eigene Seite im Ordner [docs/](docs/):
+
+| Seite | Inhalt |
+|---|---|
+| [konfiguration.md](docs/konfiguration.md) | `.env`, Zugangsdaten, TLS, gemeinsame Optionen |
+| [target-analyse.md](docs/target-analyse.md) | Target-Tabelle, Median-Schwelle, Remote-Write, `--key-label` |
+| [tsdb-und-runtime.md](docs/tsdb-und-runtime.md) | TSDB-Übersicht und Runtime-Info |
+| [exit-codes.md](docs/exit-codes.md) | Exit-Codes und `--fail-on` |
+| [metrik-endpunkt.md](docs/metrik-endpunkt.md) | `server.py`: Cache- und Live-Modus, Sicherheit, Betrieb |
+| [metriken.md](docs/metriken.md) | Referenz aller bereitgestellten Metriken |
+| [alerts.md](docs/alerts.md) | Alert-Beispiele |
+| [spring-client.md](docs/spring-client.md) | Cardinality-Analyse für Spring Boot |
+| [docker.md](docs/docker.md) | Image, Start, Veröffentlichung |
+| [entwicklung.md](docs/entwicklung.md) | Tests, CI, Code-Aufbau |
