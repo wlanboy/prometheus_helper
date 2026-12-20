@@ -14,6 +14,8 @@ Targets, deren Metrik- und/oder Labelanzahl über dem Doppelten des Medians alle
 
 Zusätzlich wird eine globale TSDB-Übersicht (`/api/v1/status/tsdb`) ausgegeben: Serien-/Label-Paar-/Chunk-Anzahl sowie die Top-Metriken und -Labels nach Serienanzahl und Speicherverbrauch – nützlich, um Cardinality-Probleme unabhängig von einzelnen Targets zu erkennen.
 
+Weitere Abschnitte (Details in [docs/server-analyse.md](docs/server-analyse.md)): veraltete Targets, Nähe zum `sample_limit`, verworfene Targets, Jobs ohne `metric_relabel_configs`, Regeln und Alerts, Alertmanager, Server-Version und WAL-Replay sowie Eigenmetriken zu Series-Churn, Speicher, Remote-Write und Scrape-Limits.
+
 Außerdem wird eine Runtime-Info-Übersicht (`/api/v1/status/runtimeinfo`) ausgegeben: Startzeit, letzter Config-Reload, konfigurierte Storage-Retention sowie erkannte WAL-/Storage-Korruptionen – nützlich, um den Prometheus-Server selbst (nicht nur seine Targets) im Blick zu behalten.
 
 ## Bauen
@@ -66,6 +68,7 @@ uv run main.py --timeout 5                       # Timeout je HTTP-Request in Se
 uv run main.py --key-label cluster               # Targets zusätzlich nach dem Label cluster unterscheiden
 uv run main.py --top-n 20                        # Anzahl der Top-Einträge je TSDB-Rangliste (Standard: 5)
 uv run main.py --fail-on down,conspicuous,reload # Exit-Code 2, wenn eine der Bedingungen zutrifft
+uv run main.py --deep                            # zusätzlich Label-Cardinality der Top-Metriken
 ```
 
 ### Gleiche job/instance-Paare
@@ -85,14 +88,15 @@ Bedingungen für `--fail-on` (kommagetrennt):
 - `down`: mindestens ein Target ist `down` oder hat einen Scrape-Fehler
 - `conspicuous`: mindestens ein Target ist auffällig (siehe `--factor`)
 - `reload`: der letzte Config-Reload ist fehlgeschlagen. Ist die Runtime-Info nicht abrufbar, löst die Bedingung nicht aus
+- `stale`, `rules`, `alerts`, `alertmanager`, `storage`, `remote-write`, `limits`: siehe [docs/exit-codes.md](docs/exit-codes.md)
 
 ## Metrik-Endpunkt (`server.py`)
 
-Neben der einmaligen Kommandozeilen-Ausgabe kann `server.py` dieselben Werte dauerhaft als Prometheus-Metriken unter `/metrics` bereitstellen, sodass ein Prometheus-Server diesen Helper selbst scrapen kann. Die Werte werden in einem Hintergrund-Thread alle 30 Sekunden abgefragt (`--refresh-interval`), ein Scrape liefert den letzten Stand. Dadurch antwortet `/metrics` auch dann sofort, wenn der Ziel-Prometheus hängt: Der Abschnitt meldet nach Ablauf von `--timeout` `prometheus_helper_scrape_success 0`, statt dass der Scrape in den `scrape_timeout` läuft. Mehrere scrapende Prometheus-Instanzen vervielfachen die Abfragen nicht. Mit `--refresh-interval 0` wird wie früher bei jedem Scrape live abgefragt. Dann sollte `--timeout` deutlich unter `scrape_timeout` / 4 liegen, weil pro Scrape vier Requests nacheinander laufen.
+Neben der einmaligen Kommandozeilen-Ausgabe kann `server.py` dieselben Werte dauerhaft als Prometheus-Metriken unter `/metrics` bereitstellen, sodass ein Prometheus-Server diesen Helper selbst scrapen kann. Die Werte werden in einem Hintergrund-Thread alle 30 Sekunden abgefragt (`--refresh-interval`), ein Scrape liefert den letzten Stand. Dadurch antwortet `/metrics` auch dann sofort, wenn der Ziel-Prometheus hängt: Der Abschnitt meldet nach Ablauf von `--timeout` `prometheus_helper_scrape_success 0`, statt dass der Scrape in den `scrape_timeout` läuft. Mehrere scrapende Prometheus-Instanzen vervielfachen die Abfragen nicht. Mit `--refresh-interval 0` wird wie früher bei jedem Scrape live abgefragt. Dann sollte `--timeout` deutlich unter `scrape_timeout` / 4 liegen, weil pro Scrape rund 40 Requests nacheinander laufen.
 
 Im Live-Modus arbeitet `server.py` gleichzeitige Scrapes nacheinander ab, weil sich alle Anfragen eine HTTP-Session zum Ziel-Prometheus teilen. Scrapen mehrere Prometheus-Instanzen, wartet jeder Scrape auf die vorherigen und kann dabei in den `scrape_timeout` laufen. Für mehrere Scraper ist deshalb der Cache-Modus gedacht.
 
-Der Endpunkt hat keine Authentifizierung und lauscht standardmäßig auf `0.0.0.0`. Wer den Port erreicht, löst damit Abfragen gegen den Ziel-Prometheus aus, die mit den hinterlegten Zugangsdaten laufen. Im Live-Modus kostet jeder Aufruf vier Requests, darunter `/api/v1/status/tsdb`, das bei großen Heads teuer ist. Der Port sollte deshalb nur für den scrapenden Prometheus erreichbar sein, etwa über eine NetworkPolicy oder mit `--bind 127.0.0.1` hinter einem Sidecar.
+Der Endpunkt hat keine Authentifizierung und lauscht standardmäßig auf `0.0.0.0`. Wer den Port erreicht, löst damit Abfragen gegen den Ziel-Prometheus aus, die mit den hinterlegten Zugangsdaten laufen. Im Live-Modus kostet jeder Aufruf rund 40 Requests, darunter `/api/v1/status/tsdb`, das bei großen Heads teuer ist. Der Port sollte deshalb nur für den scrapenden Prometheus erreichbar sein, etwa über eine NetworkPolicy oder mit `--bind 127.0.0.1` hinter einem Sidecar.
 
 Fehler bei einzelnen Abfragen, auch unerwartete Antworten wie eine HTML-Loginseite, setzen nur `prometheus_helper_scrape_success` des Abschnitts auf 0. Der Endpunkt selbst antwortet weiter mit 200.
 
@@ -214,6 +218,7 @@ Jeder Aspekt hat eine eigene Seite im Ordner [docs/](docs/):
 | [konfiguration.md](docs/konfiguration.md) | `.env`, Zugangsdaten, TLS, gemeinsame Optionen |
 | [target-analyse.md](docs/target-analyse.md) | Target-Tabelle, Median-Schwelle, Remote-Write, `--key-label` |
 | [tsdb-und-runtime.md](docs/tsdb-und-runtime.md) | TSDB-Übersicht und Runtime-Info |
+| [server-analyse.md](docs/server-analyse.md) | Scrape-Prüfungen, Regeln, Alerts, Eigenmetriken, `--deep` |
 | [exit-codes.md](docs/exit-codes.md) | Exit-Codes und `--fail-on` |
 | [metrik-endpunkt.md](docs/metrik-endpunkt.md) | `server.py`: Cache- und Live-Modus, Sicherheit, Betrieb |
 | [metriken.md](docs/metriken.md) | Referenz aller bereitgestellten Metriken |

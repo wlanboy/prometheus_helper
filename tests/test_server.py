@@ -41,6 +41,15 @@ def collect(client, key_labels=(), collector=None) -> dict[str, dict[tuple, floa
     return result
 
 
+def target_queries(client: FakeClient) -> list[str]:
+    """Die Sammelabfrage der Target-Metriken; die Eigenmetrik-Abfragen zaehlen nicht mit."""
+    return [q for q in client.queries if q.startswith("{__name__")]
+
+
+def core_sections(metrics: dict) -> dict:
+    return {k: v for k, v in metrics["prometheus_helper_scrape_success"].items() if k[0] in ("targets", "tsdb", "runtime")}
+
+
 def healthy_client() -> FakeClient:
     return FakeClient(
         targets=[
@@ -147,9 +156,10 @@ class TestCollector:
     def test_all_sections_successful(self):
         metrics = collect(healthy_client())
 
-        assert metrics["prometheus_helper_scrape_success"] == {("targets",): 1.0, ("tsdb",): 1.0, ("runtime",): 1.0}
+        assert core_sections(metrics) == {("targets",): 1.0, ("tsdb",): 1.0, ("runtime",): 1.0}
         durations = metrics["prometheus_helper_scrape_duration_seconds"]
-        assert set(durations) == {("targets",), ("tsdb",), ("runtime",)}
+        assert set(durations) == set(metrics["prometheus_helper_scrape_success"])
+        assert {("targets",), ("tsdb",), ("runtime",)} <= set(durations)
         assert all(v >= 0 for v in durations.values())
 
     def test_failed_sections_yield_empty_metrics(self, capsys):
@@ -161,7 +171,7 @@ class TestCollector:
 
         metrics = collect(client)
 
-        assert metrics["prometheus_helper_scrape_success"] == {("targets",): 0.0, ("tsdb",): 0.0, ("runtime",): 0.0}
+        assert core_sections(metrics) == {("targets",): 0.0, ("tsdb",): 0.0, ("runtime",): 0.0}
         assert metrics["prometheus_helper_target_info"] == {}
         assert metrics["prometheus_helper_tsdb_head_series"] == {}
         assert metrics["prometheus_helper_runtime_goroutines"] == {}
@@ -188,7 +198,7 @@ class TestCollector:
 
         metrics = collect(client)
 
-        assert metrics["prometheus_helper_scrape_success"] == {("targets",): 0.0, ("tsdb",): 1.0, ("runtime",): 1.0}
+        assert core_sections(metrics) == {("targets",): 0.0, ("tsdb",): 1.0, ("runtime",): 1.0}
         assert metrics["prometheus_helper_target_info"] == {}
         assert "Unerwarteter Fehler" in capsys.readouterr().err
 
@@ -227,7 +237,7 @@ class TestCollector:
     def test_describe_does_not_query(self):
         client = healthy_client()
         assert PrometheusHelperCollector(client).describe() == []
-        assert client.queries == []
+        assert target_queries(client) == []
 
     def test_concurrent_collects_are_serialized(self):
         client = healthy_client()
@@ -255,7 +265,7 @@ class TestCollector:
             thread.join(5)
 
         assert max_active == 1
-        assert len(client.queries) == 4
+        assert len(target_queries(client)) == 4
 
 
 class TestCachingCollector:
@@ -269,7 +279,7 @@ class TestCachingCollector:
         # Startzeitpunkt statt fehlendem Wert, damit time() - Wert auch ohne ersten Refresh waechst
         assert list(metrics) == ["prometheus_helper_last_refresh_timestamp_seconds"]
         assert before <= metrics["prometheus_helper_last_refresh_timestamp_seconds"][()] <= time.time()
-        assert client.queries == []
+        assert target_queries(client) == []
 
     def test_serves_snapshot_without_new_queries(self):
         client = healthy_client()
@@ -279,7 +289,7 @@ class TestCachingCollector:
         first = collect(None, collector=cached)
         second = collect(None, collector=cached)
 
-        assert len(client.queries) == 1
+        assert len(target_queries(client)) == 1
         assert first == second
         assert first["prometheus_helper_scrape_success"][("targets",)] == 1.0
         assert first["prometheus_helper_last_refresh_timestamp_seconds"][()] > 0
@@ -305,12 +315,58 @@ class TestCachingCollector:
         thread = cached.start()
         try:
             for _ in range(200):
-                if len(client.queries) >= 2:
+                if len(target_queries(client)) >= 2:
                     break
                 thread.join(0.01)
         finally:
             cached.stop()
             thread.join(1)
 
-        assert len(client.queries) >= 2
+        assert len(target_queries(client)) >= 2
         assert not thread.is_alive()
+
+
+class TestExtendedMetrics:
+    def test_new_sections_and_metrics(self):
+        client = healthy_client()
+        client.rule_groups = [
+            {"name": "g", "interval": 10, "evaluationTime": 20, "rules": [{"name": "r", "health": "err"}]}
+        ]
+        client.alert_list = [{"labels": {"alertname": "A"}, "state": "firing"}]
+        client.managers = {"activeAlertmanagers": [{}], "droppedAlertmanagers": []}
+        client.build = {"version": "3.0.0"}
+        client.replay = {"current": 5, "max": 10}
+        client.dropped = [{"discoveredLabels": {"job": "x"}}]
+        client.config = "scrape_configs:\n- job_name: node\n  sample_limit: 100\n"
+        client.targets[0]["scrapePool"] = "node"
+        client.targets[0]["scrapeInterval"] = "30s"
+        client.targets[0]["lastScrape"] = "2026-01-01T00:00:00Z"
+
+        metrics = collect(client)
+
+        sections = {k[0] for k in metrics["prometheus_helper_scrape_success"]}
+        assert {"config", "dropped_targets", "rules", "alerts", "self", "build"} <= sections
+        assert metrics["prometheus_helper_rules_failing"] == {(): 1}
+        assert metrics["prometheus_helper_rule_groups_slow"] == {(): 1}
+        assert metrics["prometheus_helper_alerts"] == {("firing",): 1, ("pending",): 0}
+        assert metrics["prometheus_helper_alertmanagers"] == {("active",): 1, ("dropped",): 0}
+        assert metrics["prometheus_helper_dropped_targets"] == {("x",): 1}
+        assert metrics["prometheus_helper_server_info"] == {("3.0.0",): 1}
+        assert metrics["prometheus_helper_wal_replay_progress"] == {(): 0.5}
+        assert metrics["prometheus_helper_target_sample_limit_ratio"][("node", "h1")] == pytest.approx(0.8)
+        assert metrics["prometheus_helper_target_scrape_interval_seconds"][("node", "h1")] == 30
+        assert metrics["prometheus_helper_target_last_scrape_age_seconds"][("node", "h1")] > 0
+
+    def test_failed_new_sections_do_not_abort(self, capsys):
+        client = healthy_client()
+        client.rule_groups = PrometheusError("rules kaputt")
+        client.config = PrometheusError("config kaputt")
+
+        metrics = collect(client)
+
+        success = metrics["prometheus_helper_scrape_success"]
+        assert success[("rules",)] == 0.0 and success[("config",)] == 0.0
+        assert metrics["prometheus_helper_rules_failing"] == {(): 0}
+        assert "prometheus_helper_target_sample_limit_ratio" not in metrics or not metrics[
+            "prometheus_helper_target_sample_limit_ratio"
+        ]

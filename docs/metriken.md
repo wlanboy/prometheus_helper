@@ -46,11 +46,52 @@ Die Länge der Ranglisten bestimmt `--top-n`.
 | `prometheus_helper_runtime_corruptions` | erkannte WAL-/Storage-Korruptionen. Kein `_total`-Suffix, weil der Wert ein Gauge ist |
 | `prometheus_helper_runtime_storage_retention_seconds` | konfigurierte Retention in Sekunden. Die Dauer `15d` oder `1h30m` wird aus `storageRetention` umgerechnet |
 
+## Zusätzliche Target-Metriken
+
+Gleiche Labels wie die Target-Metriken.
+
+| Metrik | Beschreibung |
+|---|---|
+| `prometheus_helper_target_last_scrape_age_seconds` | Sekunden seit dem letzten Scrape. Nur für gescrapte Targets |
+| `prometheus_helper_target_scrape_interval_seconds` | Scrape-Intervall des Targets |
+| `prometheus_helper_target_sample_limit_ratio` | gespeicherte Samples im Verhältnis zum `sample_limit` des Jobs. Nur für Jobs mit Limit |
+| `prometheus_helper_dropped_targets{job}` | durch Relabeling verworfene Targets je Job |
+
+## Regeln, Alerts und Server-Info
+
+| Metrik | Beschreibung |
+|---|---|
+| `prometheus_helper_rules_failing` | Regeln mit `health=err` |
+| `prometheus_helper_rule_groups_slow` | Regelgruppen, deren Auswertung länger als das Intervall dauert |
+| `prometheus_helper_alerts{state}` | Alerts nach `firing` und `pending`, ohne `Watchdog` und `InfoInhibitor` |
+| `prometheus_helper_alertmanagers{state}` | Alertmanager nach `active` und `dropped` |
+| `prometheus_helper_server_info{version}` | Version des Prometheus-Servers, Wert immer 1 |
+| `prometheus_helper_wal_replay_progress` | Fortschritt des WAL-Replays, 1 = abgeschlossen |
+
+## Eigenmetriken von Prometheus
+
+Je eine Gauge ohne Labels. Sie fehlt, wenn die zugrunde liegende Serie nicht existiert. Die Abfragen stehen in [server-analyse.md](server-analyse.md).
+
+| Metrik | Beschreibung |
+|---|---|
+| `prometheus_helper_head_series_created_1h` | neue Serien der letzten Stunde |
+| `prometheus_helper_head_series_churn_1h` | neue Serien der letzten Stunde je Head-Serie |
+| `prometheus_helper_head_series_delta_24h` | Veränderung der Head-Serien in 24 Stunden |
+| `prometheus_helper_samples_appended_rate` | eingehende Samples pro Sekunde |
+| `prometheus_helper_storage_blocks_bytes` / `storage_wal_bytes` | Größe von Blocks und WAL |
+| `prometheus_helper_storage_retention_size_bytes` | Retention-Limit, fehlt ohne Größenlimit |
+| `prometheus_helper_storage_used_ratio` | Belegung des Retention-Limits |
+| `prometheus_helper_compactions_failed_1d` / `reloads_failed_1d` | fehlgeschlagene Compactions und Block-Reloads in 24 Stunden |
+| `prometheus_helper_remote_write_failed_rate` / `remote_write_dropped_rate` | fehlgeschlagene und verworfene Samples pro Sekunde |
+| `prometheus_helper_remote_write_lag_seconds` | Rückstand von Remote-Write |
+| `prometheus_helper_notifications_dropped_rate` / `notifications_errors_1h` | verworfene Benachrichtigungen und Sendefehler |
+| `prometheus_helper_limit_exceeded_{sample,body_size,label,target}_1h` | Überschreitungen der Scrape-Limits in der letzten Stunde |
+
 ## Status des Helpers
 
 | Metrik | Beschreibung |
 |---|---|
-| `prometheus_helper_scrape_success{section}` | 1, wenn die Abfrage des Abschnitts (`targets`, `tsdb`, `runtime`) vollständig erfolgreich war, sonst 0. Auch Teilfehler wie eine gestörte Query-API setzen 0 |
+| `prometheus_helper_scrape_success{section}` | 1, wenn die Abfrage des Abschnitts (`targets`, `config`, `dropped_targets`, `tsdb`, `runtime`, `rules`, `alerts`, `self`, `build`) vollständig erfolgreich war, sonst 0. Auch Teilfehler wie eine gestörte Query-API setzen 0 |
 | `prometheus_helper_scrape_duration_seconds{section}` | Dauer der Abfrage je Abschnitt in Sekunden |
 | `prometheus_helper_last_refresh_timestamp_seconds` | Zeitpunkt der letzten Hintergrund-Aktualisierung, vor der ersten der Startzeitpunkt. Nur mit `--refresh-interval` größer als 0 |
 

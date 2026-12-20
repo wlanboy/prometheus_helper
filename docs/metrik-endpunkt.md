@@ -29,7 +29,7 @@ Ein Hintergrund-Thread fragt den Ziel-Prometheus alle `--refresh-interval` Sekun
 
 ## Live-Modus (`--refresh-interval 0`)
 
-Jeder Scrape fragt den Ziel-Prometheus direkt ab, mit vier Requests nacheinander: Targets, Query-API, TSDB und Runtime-Info.
+Jeder Scrape fragt den Ziel-Prometheus direkt ab, mit rund 40 Requests nacheinander: Targets, Konfiguration, Query-API (eine Abfrage für die Target-Metriken, eine je Eigenmetrik), TSDB, Runtime-Info, Regeln, Alerts und Server-Info.
 
 - `--timeout` sollte deutlich unter `scrape_timeout / 4` liegen.
 - Gleichzeitige Scrapes arbeitet der Server nacheinander ab, weil sich alle Anfragen eine HTTP-Session teilen. Bei mehreren scrapenden Prometheus-Instanzen wartet jeder auf die vorherigen und kann in den `scrape_timeout` laufen. Dafür ist der Cache-Modus gedacht.
@@ -42,7 +42,7 @@ Metriken ohne Wert fehlen ganz, statt mit 0 zu erscheinen. Beispiele: `prometheu
 
 ## Sicherheit
 
-Der Endpunkt hat keine Authentifizierung und lauscht standardmäßig auf `0.0.0.0`. Wer den Port erreicht, löst Abfragen gegen den Ziel-Prometheus aus, die mit den hinterlegten Zugangsdaten laufen. Im Live-Modus kostet jeder Aufruf vier Requests, darunter das teure `/api/v1/status/tsdb`.
+Der Endpunkt hat keine Authentifizierung und lauscht standardmäßig auf `0.0.0.0`. Wer den Port erreicht, löst Abfragen gegen den Ziel-Prometheus aus, die mit den hinterlegten Zugangsdaten laufen. Im Live-Modus kostet jeder Aufruf rund 40 Requests, darunter das teure `/api/v1/status/tsdb`.
 
 - Den Port nur für den scrapenden Prometheus erreichbar machen, etwa über eine NetworkPolicy.
 - Alternativ mit `--bind 127.0.0.1` hinter einem Sidecar betreiben.

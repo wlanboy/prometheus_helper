@@ -35,7 +35,7 @@ Genau diese drei Schritte führt auch `.github/workflows/ci.yml` bei Push auf `m
 
 | Datei | Aufgabe |
 |---|---|
-| `main.py` | `PrometheusClient`, Datenklassen, Abfragefunktionen (`collect_*`), Ausgabe, gemeinsame Argumente. Die anderen Skripte importieren daraus |
+| `main.py` | `PrometheusClient`, Datenklassen, Abfragefunktionen (`collect_*`), Ausgabe (`print_*`), `SELF_QUERIES` für die Eigenmetriken, gemeinsame Argumente. Die anderen Skripte importieren daraus |
 | `server.py` | `PrometheusHelperCollector` (Live-Abfrage), `CachingCollector` (Hintergrund-Thread), HTTP-Server |
 | `spring-client.py` | Parser für das Textformat, Prüfungen je Fundart, Bericht |
 
