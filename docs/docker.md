@@ -1,6 +1,6 @@
 # Docker-Image
 
-Das Image enthält `main.py`, `server.py` und `spring-client.py`. Standardmäßig startet es den Metrik-Endpunkt aus [metrik-endpunkt.md](metrik-endpunkt.md).
+Das Image enthält `main.py`, `server.py`, `spring-client.py` und die `llms.txt`, die `server.py` unter `/llms.txt` ausliefert. Standardmäßig startet es den Metrik-Endpunkt aus [metrik-endpunkt.md](metrik-endpunkt.md).
 
 ## Aufbau
 

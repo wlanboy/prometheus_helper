@@ -1,0 +1,45 @@
+# Prometheus Helper
+
+> Kommandozeilen-Tool und Metrik-Endpunkt, die den Status eines Prometheus-Servers und seiner Scrape-Targets abfragen und Cardinality-Probleme sichtbar machen.
+
+Das Repo enthält drei Skripte. `main.py` gibt einmalig einen Report aus. Er enthält Targets mit Metrik- und Labelanzahl, auffällige Targets über dem Median, TSDB-Übersicht, Runtime-Info, Regeln, Alerts und Eigenmetriken. `server.py` stellt dieselben Werte dauerhaft als Prometheus-Metriken bereit. `spring-client.py` analysiert den Endpunkt `/actuator/prometheus` einer Spring-Boot-Anwendung auf Cardinality-Probleme.
+
+Die Konfiguration kommt aus Umgebungsvariablen oder einer `.env`, Pflicht ist `PROMETHEUS_URL`, optional sind `PROMETHEUS_USER`, `PROMETHEUS_PASSWORD`, `PROMETHEUS_TOKEN`, `PROMETHEUS_VERIFY_SSL` und `PROMETHEUS_CA_BUNDLE`. Start mit `uv run main.py` oder `uv run server.py`, im Docker-Image startet `server.py` auf Port 9877. `server.py` kennt zusätzlich `--port`, `--bind` und `--refresh-interval` (Standard 30 Sekunden, 0 = live je Scrape).
+
+## API
+
+Der HTTP-Endpunkt von `server.py` hat keine Authentifizierung.
+
+- `GET /metrics`: alle Werte als Prometheus-Textformat. Im Cache-Modus liefert er den Stand der letzten Hintergrund-Abfrage. Fehler einzelner Abschnitte setzen `prometheus_helper_scrape_success{section}` auf 0, der Endpunkt antwortet weiter mit 200. Andere Pfade außer `/llms.txt` liefern ebenfalls die Metriken.
+- `GET /llms.txt`: diese Datei als `text/plain`.
+
+Einen eigenen Health-Endpunkt gibt es nicht. Den Zustand zeigen `prometheus_helper_scrape_success` und `prometheus_helper_last_refresh_timestamp_seconds`.
+
+## Metriken
+
+Alle Metriken sind Gauges mit dem Präfix `prometheus_helper_`. Die vollständige Liste mit Labels steht in [docs/metriken.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/metriken.md).
+
+- Targets (`job`, `instance`, optional `--key-label`): `target_info`, `target_up`, `target_label_count`, `target_discovered_label_count`, `target_relabel_dropped_labels`, `target_metric_count`, `target_metric_count_post_relabeling`, `target_scrape_duration_seconds`, `target_series_added`, `target_last_scrape_error`, `target_last_scrape_age_seconds`, `target_scrape_interval_seconds`, `target_sample_limit_ratio`, `dropped_targets{job}`
+- TSDB: `tsdb_head_series`, `tsdb_head_label_pairs`, `tsdb_head_chunks`, `tsdb_series_count_by_metric_name{name}`, `tsdb_label_value_count_by_label_name{name}`, `tsdb_memory_bytes_by_label_name{name}`
+- Runtime: `runtime_start_time_seconds`, `runtime_reload_config_success`, `runtime_goroutines`, `runtime_corruptions`, `runtime_storage_retention_seconds`
+- Regeln, Alerts, Server: `rules_failing`, `rule_groups_slow`, `alerts{state}`, `alertmanagers{state}`, `server_info{version}`, `wal_replay_progress`
+- Eigenmetriken von Prometheus: Series-Churn, Speicher, Remote-Write und Scrape-Limits, siehe docs/metriken.md
+- Status des Helpers: `scrape_success{section}`, `scrape_duration_seconds{section}`, `last_refresh_timestamp_seconds`
+
+## Dokumentation
+
+- [README.md](https://github.com/wlanboy/prometheus_helper/blob/main/README.md): Überblick, Konfiguration, Start, Metrik-Endpunkt, Spring-Client
+- [docs/metrik-endpunkt.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/metrik-endpunkt.md): `server.py` mit Cache- und Live-Modus, Sicherheit, Betrieb
+- [docs/metriken.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/metriken.md): Referenz aller bereitgestellten Metriken
+- [docs/konfiguration.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/konfiguration.md): `.env`, Zugangsdaten, TLS, gemeinsame Optionen
+- [docs/target-analyse.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/target-analyse.md): Target-Tabelle, Median-Schwelle, Remote-Write, `--key-label`
+- [docs/exit-codes.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/exit-codes.md): Exit-Codes von `main.py` und `--fail-on`
+- [docs/spring-client.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/spring-client.md): Cardinality-Analyse für Spring Boot
+
+## Optional
+
+- [docs/server-analyse.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/server-analyse.md): Scrape-Prüfungen, Regeln, Alerts, Eigenmetriken, `--deep`
+- [docs/tsdb-und-runtime.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/tsdb-und-runtime.md): TSDB-Übersicht und Runtime-Info
+- [docs/alerts.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/alerts.md): Alert-Beispiele
+- [docs/docker.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/docker.md): Image, Start, Veröffentlichung
+- [docs/entwicklung.md](https://github.com/wlanboy/prometheus_helper/blob/main/docs/entwicklung.md): Tests, CI, Code-Aufbau

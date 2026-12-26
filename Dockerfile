@@ -38,7 +38,7 @@ WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 
 # Copy application files
-COPY --chown=appuser:appuser main.py server.py spring-client.py /app/
+COPY main.py server.py spring-client.py llms.txt /app/
 
 # Use non-root user
 USER appuser

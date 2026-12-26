@@ -3,15 +3,20 @@ from __future__ import annotations
 import threading
 import time
 from datetime import UTC, datetime
+from urllib.request import urlopen
 
 import pytest
 from conftest import FakeClient, sample
+from prometheus_client import CollectorRegistry, Gauge
 
 from main import PrometheusError
 from server import (
+    LLMS_TXT_PATH,
     CachingCollector,
     PrometheusHelperCollector,
+    make_app,
     parse_duration_to_seconds,
+    start_server,
 )
 
 
@@ -370,3 +375,25 @@ class TestExtendedMetrics:
         assert "prometheus_helper_target_sample_limit_ratio" not in metrics or not metrics[
             "prometheus_helper_target_sample_limit_ratio"
         ]
+
+
+def test_http_server_serves_llms_txt_and_metrics():
+    registry = CollectorRegistry()
+    Gauge("prometheus_helper_test", "Testwert", registry=registry).set(1)
+    llms_txt = LLMS_TXT_PATH.read_bytes()
+    httpd = start_server(0, "127.0.0.1", make_app(llms_txt, registry))
+    base = f"http://127.0.0.1:{httpd.server_port}"
+    try:
+        with urlopen(f"{base}/llms.txt", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "text/plain; charset=utf-8"
+            body = resp.read()
+        assert body == llms_txt
+        assert body.startswith(b"# Prometheus Helper\n")
+
+        with urlopen(f"{base}/metrics", timeout=5) as resp:
+            assert resp.status == 200
+            assert b"prometheus_helper_test 1.0" in resp.read()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

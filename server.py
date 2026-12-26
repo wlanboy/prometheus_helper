@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import argparse
 import signal
+import socket
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TypeVar
+from wsgiref.simple_server import WSGIRequestHandler, make_server
 
-from prometheus_client import start_http_server
+from prometheus_client import make_wsgi_app
 from prometheus_client.core import REGISTRY, GaugeMetricFamily
+from prometheus_client.exposition import ThreadingWSGIServer
+from prometheus_client.registry import Collector
 
 from main import (
     DEFAULT_TOP_N,
@@ -469,6 +474,46 @@ class CachingCollector:
         yield last_refresh
 
 
+LLMS_TXT_PATH = Path(__file__).with_name("llms.txt")
+
+
+def make_app(llms_txt: bytes, registry: Collector = REGISTRY):
+    """WSGI-App: /llms.txt liefert die Projektbeschreibung, alle anderen Pfade gehen wie bei
+    start_http_server an die Metrik-App von prometheus_client."""
+    metrics_app = make_wsgi_app(registry)
+
+    def app(environ, start_response):
+        if environ.get("PATH_INFO") == "/llms.txt" and environ.get("REQUEST_METHOD") in ("GET", "HEAD"):
+            start_response(
+                "200 OK",
+                [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(len(llms_txt)))],
+            )
+            return [b""] if environ["REQUEST_METHOD"] == "HEAD" else [llms_txt]
+        return metrics_app(environ, start_response)
+
+    return app
+
+
+class _SilentHandler(WSGIRequestHandler):
+    """Kein Access-Log je Scrape, wie beim Handler von start_http_server."""
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_server(port: int, addr: str, app) -> ThreadingWSGIServer:
+    """Wie prometheus_client.start_http_server, aber mit eigener WSGI-App, Server-Thread als Daemon."""
+    # Adressfamilie passend zu --bind waehlen, damit auch IPv6-Adressen wie :: funktionieren
+    family, _, _, _, sockaddr = socket.getaddrinfo(addr, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)[0]
+
+    class Server(ThreadingWSGIServer):
+        address_family = family
+
+    httpd = make_server(str(sockaddr[0]), port, app, Server, handler_class=_SilentHandler)
+    threading.Thread(target=httpd.serve_forever, name="prometheus-helper-http", daemon=True).start()
+    return httpd
+
+
 def non_negative_float(value: str) -> float:
     try:
         number = float(value)
@@ -512,8 +557,8 @@ def main() -> None:
         REGISTRY.register(cached)
     else:
         REGISTRY.register(collector)
-    start_http_server(args.port, addr=args.bind)
-    print(f"Metrik-Endpunkt laeuft auf http://{args.bind}:{args.port}/metrics")
+    start_server(args.port, args.bind, make_app(LLMS_TXT_PATH.read_bytes()))
+    print(f"Metrik-Endpunkt laeuft auf http://{args.bind}:{args.port}/metrics, Beschreibung unter /llms.txt")
 
     try:
         while True:

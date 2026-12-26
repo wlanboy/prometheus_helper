@@ -98,6 +98,8 @@ Im Live-Modus arbeitet `server.py` gleichzeitige Scrapes nacheinander ab, weil s
 
 Der Endpunkt hat keine Authentifizierung und lauscht standardmäßig auf `0.0.0.0`. Wer den Port erreicht, löst damit Abfragen gegen den Ziel-Prometheus aus, die mit den hinterlegten Zugangsdaten laufen. Im Live-Modus kostet jeder Aufruf rund 40 Requests, darunter `/api/v1/status/tsdb`, das bei großen Heads teuer ist. Der Port sollte deshalb nur für den scrapenden Prometheus erreichbar sein, etwa über eine NetworkPolicy oder mit `--bind 127.0.0.1` hinter einem Sidecar.
 
+Unter `/llms.txt` liefert derselbe Port eine Projektbeschreibung für LLMs als `text/plain` aus der Datei [llms.txt](llms.txt).
+
 Fehler bei einzelnen Abfragen, auch unerwartete Antworten wie eine HTML-Loginseite, setzen nur `prometheus_helper_scrape_success` des Abschnitts auf 0. Der Endpunkt selbst antwortet weiter mit 200.
 
 ```bash
