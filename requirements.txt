@@ -8,7 +8,7 @@ idna==3.22
     # via requests
 prometheus-client==0.27.0
     # via prometheus-helper
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via prometheus-helper
 pyyaml==6.0.5
     # via prometheus-helper
