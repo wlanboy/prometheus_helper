@@ -6,23 +6,22 @@ import pytest
 from conftest import FakeClient
 
 import main
-from main import (
-    PrometheusError,
-    RuleGroupStatus,
-    TargetStatus,
+from checks import self_problems
+from cli import EXIT_FAIL_ON, triggered_conditions
+from client import PrometheusError
+from collect import (
     apply_sample_limits,
     collect_alerts,
-    collect_build_status,
     collect_dropped_targets,
     collect_label_cardinality,
     collect_rules,
     collect_scrape_config,
     collect_self_metrics,
-    parse_duration_to_seconds,
-    print_target_checks,
-    self_problems,
-    triggered_conditions,
+    collect_server_status,
 )
+from models import Condition, RuleGroupStatus, TargetStatus, parse_duration_to_seconds
+from queries import SELF_QUERIES
+from report import print_target_checks
 
 NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -147,13 +146,13 @@ class TestAlerts:
         assert collect_alerts(client).active_alertmanagers is None
 
 
-def test_collect_build_status_tolerates_missing_parts():
+def test_collect_server_status_tolerates_missing_parts():
     client = FakeClient(
         build={"version": "3.0.0"},
         flag_values={"storage.tsdb.retention.size": "10GB", "storage.tsdb.retention.time": ""},
         replay=PrometheusError("503"),
     )
-    build = collect_build_status(client)
+    build = collect_server_status(client)
     assert build.version == "3.0.0" and build.retention_size == "10GB" and build.retention_time is None
     assert build.wal_replay_current is None
 
@@ -171,7 +170,7 @@ class TestSelfMetrics:
     def test_errors_collected_and_continue(self):
         errors: list[PrometheusError] = []
         collect_self_metrics(FakeClient(query_result=PrometheusError("x")), errors)
-        assert len(errors) == len(main.SELF_QUERIES)
+        assert len(errors) == len(SELF_QUERIES)
 
     def test_problems(self):
         problems = self_problems(
@@ -184,10 +183,10 @@ class TestSelfMetrics:
                 "limit_exceeded_sample_1h": 3.0,
             }
         )
-        assert len(problems["storage"]) == 2
-        assert len(problems["remote-write"]) == 2
-        assert len(problems["alertmanager"]) == 1
-        assert problems["limits"] == ["sample_limit ueberschritten (1h): 3x"]
+        assert len(problems[Condition.STORAGE]) == 2
+        assert len(problems[Condition.REMOTE_WRITE]) == 2
+        assert len(problems[Condition.ALERTMANAGER]) == 1
+        assert problems[Condition.LIMITS] == ["sample_limit ueberschritten (1h): 3x"]
 
     def test_no_problems_without_data(self):
         assert not any(self_problems({}).values())
@@ -203,7 +202,7 @@ def test_label_cardinality_ranks_labels():
     assert collect_label_cardinality(client, ["bad name{"]) == {}
 
 
-def test_parse_duration_moved_to_main():
+def test_parse_duration():
     assert parse_duration_to_seconds("1h30m") == 5400
 
 
@@ -213,7 +212,7 @@ class TestPrintTargetChecks:
         statuses = [make_target(instance="old", last_scrape=old), make_target(instance="full", sample_limit=100)]
         problems = print_target_checks(statuses, {"j": 3}, {}, now=NOW)
         out = capsys.readouterr().out
-        assert len(problems["stale"]) == 1 and len(problems["limits"]) == 1
+        assert len(problems[Condition.STALE]) == 1 and len(problems[Condition.LIMITS]) == 1
         assert "Verworfene Targets (Relabeling): 3" in out
 
     def test_hot_job_without_metric_relabel(self, capsys):
@@ -232,12 +231,12 @@ class TestPrintTargetChecks:
 
 
 def test_triggered_with_new_conditions():
-    fail_on = frozenset({"rules", "storage"})
-    problems = {"rules": ["a", "b"], "storage": [], "alerts": ["x"]}
+    fail_on = frozenset({Condition.RULES, Condition.STORAGE})
+    problems = {Condition.RULES: ["a", "b"], Condition.STORAGE: [], Condition.ALERTS: ["x"]}
     assert triggered_conditions(fail_on, 0, 0, None, problems) == ["rules (2)"]
 
 
-def test_main_full_run_with_extended_sections(monkeypatch, capsys):
+def test_main_full_run_with_extended_sections(use_main, capsys):
     client = FakeClient(
         targets=[{"labels": {"job": "j", "instance": "i"}, "health": "up", "scrapePool": "j"}],
         query_result=[{"metric": {}, "value": [0, "1"]}],
@@ -248,13 +247,12 @@ def test_main_full_run_with_extended_sections(monkeypatch, capsys):
         series_list=[{"__name__": "m", "a": "1"}],
         tsdb={"seriesCountByMetricName": [{"name": "m", "value": 1}]},
     )
-    monkeypatch.setattr(main, "create_client_or_exit", lambda args: client)
-    monkeypatch.setattr("sys.argv", ["main.py", "--deep", "--fail-on", "rules,alerts"])
+    use_main(client, ["main.py", "--deep", "--fail-on", "rules,alerts"])
 
     with pytest.raises(SystemExit) as excinfo:
         main.main()
 
-    assert excinfo.value.code == main.EXIT_FAIL_ON
+    assert excinfo.value.code == EXIT_FAIL_ON
     captured = capsys.readouterr()
     assert "Fehlgeschlagene Regeln (1)" in captured.out
     assert "Feuernd (1): A" in captured.out
@@ -264,4 +262,4 @@ def test_main_full_run_with_extended_sections(monkeypatch, capsys):
 
 def test_zero_retention_size_means_unlimited():
     client = FakeClient(build={"version": "3"}, flag_values={"storage.tsdb.retention.size": "0B"})
-    assert collect_build_status(client).retention_size is None
+    assert collect_server_status(client).retention_size is None

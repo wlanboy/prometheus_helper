@@ -1,10 +1,10 @@
 # Docker-Image
 
-Das Image enthält `main.py`, `server.py`, `spring-client.py` und die `llms.txt`, die `server.py` unter `/llms.txt` ausliefert. Standardmäßig startet es den Metrik-Endpunkt aus [metrik-endpunkt.md](metrik-endpunkt.md).
+Das Image enthält `main.py`, `server.py`, `spring-client.py`, die gemeinsamen Module (siehe [entwicklung.md](entwicklung.md)) und die `llms.txt`, die `server.py` unter `/llms.txt` ausliefert. Standardmäßig startet es den Metrik-Endpunkt aus [metrik-endpunkt.md](metrik-endpunkt.md).
 
 ## Aufbau
 
-- Zweistufiger Build auf `python:3.15-slim`. Die Abhängigkeiten kommen aus `requirements.txt` und werden nur als Binary-Wheels installiert (`--only-binary=:all:`).
+- Zweistufiger Build auf `python:3.14-slim`, dieselbe Python-Version wie lokal und in der CI. Die Abhängigkeiten kommen aus `requirements.txt` und werden nur als Binary-Wheels installiert (`--only-binary=:all:`).
 - Die virtuelle Umgebung liegt in `/opt/venv` und wird in die Runtime-Stufe kopiert.
 - Der Prozess läuft als `appuser` (UID/GID 1000), nicht als root.
 - `EXPOSE 9877`, `ENTRYPOINT ["python", "server.py"]`.

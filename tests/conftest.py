@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from main import PrometheusClient, PrometheusError
+import pytest
+
+import main
+from client import PrometheusClient, PrometheusError
 
 
 class FakeClient(PrometheusClient):
@@ -88,3 +91,14 @@ class FakeClient(PrometheusClient):
 
 def sample(name: str, job: str, instance: str, value: str) -> dict:
     return {"metric": {"__name__": name, "job": job, "instance": instance}, "value": [0, value]}
+
+
+@pytest.fixture
+def use_main(monkeypatch):
+    """Bereitet main.main() mit einem vorgegebenen Client und Argumenten vor."""
+
+    def prepare(client: PrometheusClient, argv: list[str]) -> None:
+        monkeypatch.setattr(main, "create_client_or_exit", lambda args: client)
+        monkeypatch.setattr("sys.argv", argv)
+
+    return prepare

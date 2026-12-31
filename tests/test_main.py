@@ -2,43 +2,54 @@ from __future__ import annotations
 
 import argparse
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import requests
 from conftest import FakeClient, sample
 
+import client as client_module
 import main
-from main import (
+from checks import conspicuous_threshold
+from cli import (
     EXIT_FAIL_ON,
-    SOURCE_REMOTE_WRITE,
-    SOURCE_SCRAPE,
+    fail_on_conditions,
+    key_label,
+    positive_float,
+    positive_int,
+    triggered_conditions,
+)
+from client import (
+    ConnectionSettings,
     PrometheusClient,
     PrometheusConfig,
     PrometheusError,
-    RuntimeStatus,
-    TargetKey,
-    TargetStatus,
     build_client,
+    load_config,
+    str_to_bool,
+)
+from collect import (
     collect_runtime_status,
     collect_target_status,
     collect_tsdb_status,
-    conspicuous_threshold,
-    fail_on_conditions,
+    query_metrics_by_target,
+)
+from models import (
+    SOURCE_REMOTE_WRITE,
+    SOURCE_SCRAPE,
+    Condition,
+    Health,
+    RuntimeStatus,
+    TargetKey,
+    TargetStatus,
     format_bytes,
     format_duration,
-    key_label,
-    load_config,
     parse_timestamp,
-    positive_float,
-    positive_int,
-    print_report,
-    query_metrics_by_target,
-    str_to_bool,
-    triggered_conditions,
 )
+from report import print_report
 
-REAL_LOAD_DOTENV = main.load_dotenv
+REAL_LOAD_DOTENV = client_module.load_dotenv
 
 
 def make_status(**overrides) -> TargetStatus:
@@ -93,7 +104,7 @@ class TestPrometheusClient:
     session: MagicMock
 
     def make_client(self, response=None, exc=None) -> PrometheusClient:
-        client = PrometheusClient("https://prom.example/", "u", "p")
+        client = PrometheusClient("https://prom.example/", ConnectionSettings("u", "p"))
         self.session = MagicMock()
         if exc is not None:
             self.session.get.side_effect = exc
@@ -180,15 +191,15 @@ class TestPrometheusClient:
         [("u", "p", ("u", "p")), ("u", None, None), (None, "p", None), (None, None, None)],
     )
     def test_auth_only_with_user_and_password(self, user, password, expected):
-        assert PrometheusClient("http://x", user, password).session.auth == expected
+        assert PrometheusClient("http://x", ConnectionSettings(user, password)).session.auth == expected
 
     def test_bearer_token_replaces_basic_auth(self):
-        client = PrometheusClient("http://x", "u", "p", token="t0k")
+        client = PrometheusClient("http://x", ConnectionSettings("u", "p", token="t0k"))
         assert client.session.auth is None
         assert client.session.headers["Authorization"] == "Bearer t0k"
 
     def test_no_authorization_header_without_token(self):
-        assert "Authorization" not in PrometheusClient("http://x", "u", "p").session.headers
+        assert "Authorization" not in PrometheusClient("http://x", ConnectionSettings("u", "p")).session.headers
 
     @pytest.mark.parametrize(
         "verify_ssl, ca_bundle, expected",
@@ -200,7 +211,7 @@ class TestPrometheusClient:
         ],
     )
     def test_verify_setting(self, verify_ssl, ca_bundle, expected):
-        client = PrometheusClient("http://x", None, None, verify_ssl=verify_ssl, ca_bundle=ca_bundle)
+        client = PrometheusClient("http://x", ConnectionSettings(verify_ssl=verify_ssl, ca_bundle=ca_bundle))
         assert client.session.verify == expected
 
 
@@ -308,7 +319,7 @@ class TestCollectTargetStatus:
                 job="node",
                 instance="h1:9100",
                 source=SOURCE_SCRAPE,
-                health="down",
+                health=Health.DOWN,
                 label_count=3,
                 discovered_label_count=4,
                 metric_count=123,
@@ -599,7 +610,7 @@ class TestFailOn:
         return RuntimeStatus(None, reload_ok, None, None, None, None)
 
     def test_triggered(self):
-        all_conditions = frozenset({"down", "conspicuous", "reload"})
+        all_conditions = frozenset({Condition.DOWN, Condition.CONSPICUOUS, Condition.RELOAD})
         assert triggered_conditions(all_conditions, 2, 1, self.runtime(False)) == [
             "down (2 Target(s))",
             "conspicuous (1 Target(s))",
@@ -611,12 +622,11 @@ class TestFailOn:
         assert triggered_conditions(all_conditions, 0, 0, self.runtime(None)) == []
 
     def test_only_selected_conditions(self):
-        assert triggered_conditions(frozenset({"reload"}), 5, 5, self.runtime(True)) == []
+        assert triggered_conditions(frozenset({Condition.RELOAD}), 5, 5, self.runtime(True)) == []
 
-    def test_main_exit_code(self, monkeypatch, capsys):
+    def test_main_exit_code(self, use_main, capsys):
         client = FakeClient(targets=[{"labels": {"job": "j", "instance": "i"}, "health": "down"}])
-        monkeypatch.setattr(main, "create_client_or_exit", lambda args: client)
-        monkeypatch.setattr("sys.argv", ["main.py", "--fail-on", "down"])
+        use_main(client, ["main.py", "--fail-on", "down"])
 
         with pytest.raises(SystemExit) as excinfo:
             main.main()
@@ -625,13 +635,12 @@ class TestFailOn:
         assert "down (1 Target(s))" in capsys.readouterr().err
 
     @pytest.mark.parametrize("argv", [["main.py"], ["main.py", "--fail-on", "down,conspicuous"]])
-    def test_main_query_error_exits_with_error(self, monkeypatch, capsys, argv):
+    def test_main_query_error_exits_with_error(self, use_main, capsys, argv):
         client = FakeClient(
             targets=[{"labels": {"job": "j", "instance": "i"}, "health": "up"}],
             query_result=PrometheusError("query failed"),
         )
-        monkeypatch.setattr(main, "create_client_or_exit", lambda args: client)
-        monkeypatch.setattr("sys.argv", argv)
+        use_main(client, argv)
 
         with pytest.raises(SystemExit) as excinfo:
             main.main()
@@ -639,13 +648,12 @@ class TestFailOn:
         assert excinfo.value.code == 1
         assert "Auswertung unvollstaendig" in capsys.readouterr().err
 
-    def test_main_query_error_wins_over_fail_on(self, monkeypatch, capsys):
+    def test_main_query_error_wins_over_fail_on(self, use_main, capsys):
         client = FakeClient(
             targets=[{"labels": {"job": "j", "instance": "i"}, "health": "down"}],
             query_result=PrometheusError("query failed"),
         )
-        monkeypatch.setattr(main, "create_client_or_exit", lambda args: client)
-        monkeypatch.setattr("sys.argv", ["main.py", "--fail-on", "down"])
+        use_main(client, ["main.py", "--fail-on", "down"])
 
         with pytest.raises(SystemExit) as excinfo:
             main.main()
@@ -655,10 +663,9 @@ class TestFailOn:
         assert "down (1 Target(s))" in err
         assert "Auswertung unvollstaendig" in err
 
-    def test_main_passes_top_n_to_tsdb_report(self, monkeypatch, capsys):
+    def test_main_passes_top_n_to_tsdb_report(self, use_main, capsys):
         client = FakeClient(tsdb={"seriesCountByMetricName": [{"name": f"m{i}", "value": 10 - i} for i in range(8)]})
-        monkeypatch.setattr(main, "create_client_or_exit", lambda args: client)
-        monkeypatch.setattr("sys.argv", ["main.py", "--top-n", "7"])
+        use_main(client, ["main.py", "--top-n", "7"])
 
         main.main()
 
@@ -667,10 +674,9 @@ class TestFailOn:
         assert "Top 7 Metriken nach Serienanzahl" in out
         assert "m6" in out and "m7" not in out
 
-    def test_main_without_fail_on_exits_normally(self, monkeypatch, capsys):
+    def test_main_without_fail_on_exits_normally(self, use_main, capsys):
         client = FakeClient(targets=[{"labels": {"job": "j", "instance": "i"}, "health": "down"}])
-        monkeypatch.setattr(main, "create_client_or_exit", lambda args: client)
-        monkeypatch.setattr("sys.argv", ["main.py"])
+        use_main(client, ["main.py"])
         main.main()
 
 
@@ -754,7 +760,7 @@ class TestLoadConfig:
             monkeypatch.setenv(name, "")
             monkeypatch.delenv(name)
         # Keine echte .env aus dem Arbeitsverzeichnis einlesen
-        monkeypatch.setattr(main, "load_dotenv", lambda **kwargs: False)
+        monkeypatch.setattr(client_module, "load_dotenv", lambda **kwargs: False)
 
     def test_missing_url_raises(self):
         with pytest.raises(PrometheusError, match="PROMETHEUS_URL"):
@@ -762,9 +768,7 @@ class TestLoadConfig:
 
     def test_defaults(self, monkeypatch):
         monkeypatch.setenv("PROMETHEUS_URL", "http://prom")
-        assert load_config(None) == PrometheusConfig(
-            url="http://prom", user=None, password=None, verify_ssl=True, ca_bundle=None
-        )
+        assert load_config(None) == PrometheusConfig(url="http://prom", connection=ConnectionSettings())
 
     def test_all_values(self, monkeypatch):
         monkeypatch.setenv("PROMETHEUS_URL", "http://prom")
@@ -774,31 +778,32 @@ class TestLoadConfig:
         monkeypatch.setenv("PROMETHEUS_CA_BUNDLE", "/ca.pem")
         monkeypatch.setenv("PROMETHEUS_TOKEN", "t")
         assert load_config(None) == PrometheusConfig(
-            url="http://prom", user="u", password="p", verify_ssl=False, ca_bundle="/ca.pem", token="t"
+            url="http://prom",
+            connection=ConnectionSettings("u", "p", token="t", verify_ssl=False, ca_bundle="/ca.pem"),
         )
 
     def test_empty_ca_bundle_is_none(self, monkeypatch):
         monkeypatch.setenv("PROMETHEUS_URL", "http://prom")
         monkeypatch.setenv("PROMETHEUS_CA_BUNDLE", "")
-        assert load_config(None).ca_bundle is None
+        assert load_config(None).connection.ca_bundle is None
 
     def test_reads_env_file(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(main, "load_dotenv", REAL_LOAD_DOTENV)
+        monkeypatch.setattr(client_module, "load_dotenv", REAL_LOAD_DOTENV)
         env_file = tmp_path / ".env"
         env_file.write_text("PROMETHEUS_URL=http://from-file\nPROMETHEUS_USER=fileuser\n")
 
         config = load_config(str(env_file))
 
         assert config.url == "http://from-file"
-        assert config.user == "fileuser"
+        assert config.connection.user == "fileuser"
 
 
 class TestBuildClient:
     @staticmethod
     def config(**overrides) -> PrometheusConfig:
-        values = {"url": "https://prom", "user": "u", "password": "p", "verify_ssl": True, "ca_bundle": None}
+        values: dict[str, Any] = {"user": "u", "password": "p"}
         values.update(overrides)
-        return PrometheusConfig(**values)
+        return PrometheusConfig("https://prom", ConnectionSettings(**values))
 
     def test_insecure_overrides_config_and_ignores_missing_ca(self):
         client = build_client(self.config(ca_bundle="/does/not/exist"), insecure=True)

@@ -3,30 +3,30 @@
 Kommandozeilen-Tool, das den Status eines Prometheus-Servers abfragt und einen Überblick über dessen aktive Scrape-Targets liefert. Die Anmeldung erfolgt per HTTP Basic Auth oder Bearer-Token. Für jedes Target werden folgende Werte ermittelt:
 
 - Anzahl der gescrapten Metriken (`scrape_samples_scraped`) sowie der davon tatsächlich gespeicherten nach `metric_relabel_configs` (`scrape_samples_post_metric_relabeling`)
-- Anzahl der Target-Labels nach dem Relabeling sowie roh vor dem Relabeling (`discoveredLabels`) – die Differenz zeigt, wie viele Labels durch Relabeling entfernt werden
+- Anzahl der Target-Labels nach dem Relabeling sowie roh vor dem Relabeling (`discoveredLabels`). Die Differenz zeigt, wie viele Labels durch Relabeling entfernt werden
 - Scrape-Dauer (`scrape_duration_seconds`)
 - Anzahl neu hinzugekommener Serien pro Scrape (`scrape_series_added`)
 - letzter Scrape-Fehler (`lastError`)
 
 Neben den aktiven Targets aus `/api/v1/targets` werden auch Targets berücksichtigt, deren Scrape-Ergebnisse nur per Remote-Write ankommen (z. B. von Grafana Alloy). Sie werden über die Serien `up`/`scrape_samples_scraped` erkannt und mit der Quelle `remote_write` gekennzeichnet. Labelanzahl und Fehlertext sind für sie nicht verfügbar; die Health wird aus `up` abgeleitet.
 
-Targets, deren Metrik- und/oder Labelanzahl über dem Doppelten des Medians aller Targets liegt (Faktor per `--factor` einstellbar), werden in der Ausgabe als auffällig markiert. Der Median wird im Gegensatz zum Mittelwert nicht von einzelnen Ausreißern verzerrt – so lassen sich Targets identifizieren, die besonders viele Metriken oder besonders viele Labels liefern. Targets mit fehlgeschlagenem letzten Scrape werden gesondert aufgelistet.
+Targets, deren Metrik- und/oder Labelanzahl über dem Doppelten des Medians aller Targets liegt (Faktor per `--factor` einstellbar), werden in der Ausgabe als auffällig markiert. Der Median wird im Gegensatz zum Mittelwert nicht von einzelnen Ausreißern verzerrt. So lassen sich Targets identifizieren, die besonders viele Metriken oder besonders viele Labels liefern. Targets mit fehlgeschlagenem letzten Scrape werden gesondert aufgelistet.
 
-Zusätzlich wird eine globale TSDB-Übersicht (`/api/v1/status/tsdb`) ausgegeben: Serien-/Label-Paar-/Chunk-Anzahl sowie die Top-Metriken und -Labels nach Serienanzahl und Speicherverbrauch – nützlich, um Cardinality-Probleme unabhängig von einzelnen Targets zu erkennen.
+Zusätzlich wird eine globale TSDB-Übersicht (`/api/v1/status/tsdb`) ausgegeben: Serien-/Label-Paar-/Chunk-Anzahl sowie die Top-Metriken und -Labels nach Serienanzahl und Speicherverbrauch. Das ist nützlich, um Cardinality-Probleme unabhängig von einzelnen Targets zu erkennen.
 
 Weitere Abschnitte (Details in [docs/server-analyse.md](docs/server-analyse.md)): veraltete Targets, Nähe zum `sample_limit`, verworfene Targets, Jobs ohne `metric_relabel_configs`, Regeln und Alerts, Alertmanager, Server-Version und WAL-Replay sowie Eigenmetriken zu Series-Churn, Speicher, Remote-Write und Scrape-Limits.
 
-Außerdem wird eine Runtime-Info-Übersicht (`/api/v1/status/runtimeinfo`) ausgegeben: Startzeit, letzter Config-Reload, konfigurierte Storage-Retention sowie erkannte WAL-/Storage-Korruptionen – nützlich, um den Prometheus-Server selbst (nicht nur seine Targets) im Blick zu behalten.
+Außerdem wird eine Runtime-Info-Übersicht (`/api/v1/status/runtimeinfo`) ausgegeben: Startzeit, letzter Config-Reload, konfigurierte Storage-Retention sowie erkannte WAL-/Storage-Korruptionen. Das ist nützlich, um den Prometheus-Server selbst (nicht nur seine Targets) im Blick zu behalten.
 
 ## Bauen
 
-Das Projekt nutzt [uv](https://docs.astral.sh/uv/) zur Verwaltung der virtuellen Umgebung und der Abhängigkeiten.
+Das Projekt braucht Python 3.14 und nutzt [uv](https://docs.astral.sh/uv/) zur Verwaltung der virtuellen Umgebung und der Abhängigkeiten.
 
 ```bash
 uv sync
 ```
 
-Damit wird die virtuelle Umgebung angelegt und `requests`, `python-dotenv` sowie `prometheus-client` installiert.
+Damit wird die virtuelle Umgebung angelegt und `requests`, `python-dotenv`, `prometheus-client` und `pyyaml` installiert.
 
 ## Konfigurieren
 
@@ -45,7 +45,7 @@ Anschließend in der `.env` anpassen:
 | `PROMETHEUS_URL` | ja | Basis-URL des Prometheus-Servers, z. B. `https://prometheus.example.com` |
 | `PROMETHEUS_USER` | nein | Benutzername für Basic Auth |
 | `PROMETHEUS_PASSWORD` | nein | Passwort für Basic Auth |
-| `PROMETHEUS_VERIFY_SSL` | nein | `true`/`false` – SSL-Zertifikatsprüfung aktivieren/deaktivieren (Standard: `true`) |
+| `PROMETHEUS_VERIFY_SSL` | nein | `true`/`false`, SSL-Zertifikatsprüfung aktivieren/deaktivieren (Standard: `true`) |
 | `PROMETHEUS_CA_BUNDLE` | nein | Pfad zu einem CA-Bundle, z. B. `/etc/ssl/certs/ca-certificates.crt` für eine eigene CA |
 | `PROMETHEUS_TOKEN` | nein | Bearer-Token, z. B. für Prometheus hinter OpenShift oder einem OAuth-Proxy. Hat Vorrang vor Basic Auth |
 
@@ -144,9 +144,18 @@ Bereitgestellte Metriken:
 | `prometheus_helper_runtime_goroutines` | Anzahl laufender Goroutinen im Prometheus-Prozess |
 | `prometheus_helper_runtime_corruptions` | Anzahl erkannter WAL-/Storage-Korruptionen (`corruptionCount`) |
 | `prometheus_helper_runtime_storage_retention_seconds` | Konfigurierte Storage-Retention in Sekunden (aus `storageRetention`, z. B. `15d`) |
-| `prometheus_helper_scrape_success{section}` | 1 wenn die Abfrage des Abschnitts (`targets`, `tsdb`, `runtime`) vollständig erfolgreich war, sonst 0 – auch bei Teilfehlern wie gestörter Query-API |
+| `prometheus_helper_target_last_scrape_age_seconds{job,instance}` | Sekunden seit dem letzten Scrape (nur gescrapte Targets) |
+| `prometheus_helper_target_scrape_interval_seconds{job,instance}` | Scrape-Intervall des Targets |
+| `prometheus_helper_target_sample_limit_ratio{job,instance}` | Gespeicherte Samples im Verhältnis zum `sample_limit` des Jobs (nur Jobs mit Limit) |
+| `prometheus_helper_dropped_targets{job}` | Durch Relabeling verworfene Targets je Job |
+| `prometheus_helper_rules_failing`, `prometheus_helper_rule_groups_slow` | Fehlgeschlagene Regeln und zu langsame Regelgruppen |
+| `prometheus_helper_alerts{state}`, `prometheus_helper_alertmanagers{state}` | Alerts und Alertmanager nach Zustand |
+| `prometheus_helper_server_info{version}`, `prometheus_helper_wal_replay_progress` | Version des Prometheus-Servers und Fortschritt des WAL-Replays |
+| `prometheus_helper_scrape_success{section}` | 1 wenn die Abfrage des Abschnitts (`targets`, `config`, `dropped_targets`, `tsdb`, `runtime`, `rules`, `alerts`, `self`, `build`) vollständig erfolgreich war, sonst 0, auch bei Teilfehlern wie gestörter Query-API |
 | `prometheus_helper_scrape_duration_seconds{section}` | Dauer der Abfrage je Abschnitt in Sekunden |
 | `prometheus_helper_last_refresh_timestamp_seconds` | Zeitpunkt der letzten Hintergrund-Aktualisierung als Unix-Timestamp, vor der ersten der Startzeitpunkt des Helpers (nur mit `--refresh-interval` > 0) |
+
+Dazu kommen die Eigenmetriken von Prometheus. Die vollständige Referenz steht in [docs/metriken.md](docs/metriken.md).
 
 Beispiel-Alert, der anschlägt, wenn der Helper den Ziel-Prometheus nicht (vollständig) abfragen kann:
 
@@ -202,7 +211,7 @@ uv run spring-client.py --fail-on-findings             # Exit-Code 2 bei Cardina
 
 Die URL kommt aus dem Argument oder aus `SPRING_METRICS_URL`. Zugangsdaten liest das Skript nur aus Umgebungsvariablen bzw. der `.env`, damit sie nicht in der Shell-History landen. Für Basic Auth sind das `SPRING_METRICS_USER`/`SPRING_METRICS_PASSWORD`, `SPRING_METRICS_TOKEN` für Bearer-Token (hat Vorrang), dazu `SPRING_METRICS_VERIFY_SSL` und `SPRING_METRICS_CA_BUNDLE`. Ist nur eine der beiden Basic-Auth-Variablen gesetzt, bricht das Skript mit einer Fehlermeldung ab. `--insecure`, `--ca-file`, `--timeout` und `--env-file` funktionieren wie bei `main.py`.
 
-Eine URL und `--file` schließen sich gegenseitig aus. Dateien dürfen im Textformat 0.0.4 oder in OpenMetrics vorliegen. OpenMetrics erkennt das Skript an der abschließenden Zeile `# EOF`.
+Eine URL und `--file` schließen sich gegenseitig aus. Dateien dürfen im Textformat 0.0.4 oder in OpenMetrics vorliegen. OpenMetrics erkennt das Skript an der abschließenden Zeile `# EOF`. Die Eingabe muss UTF-8 sein, sonst endet das Skript mit einer Fehlermeldung.
 
 Im Docker-Image liegt das Skript neben `server.py`. Weil das Image standardmäßig `server.py` startet, braucht der Aufruf `--entrypoint python`:
 

@@ -35,7 +35,7 @@ Per Query-API ausgewertet, in der Ausgabe nur, wenn die Serie existiert (Remote-
 | Alertmanager | verworfene Benachrichtigungen, Sendefehler |
 | Limits | Überschreitungen von `sample_limit`, `body_size_limit`, `label_limit` und `target_limit` in der letzten Stunde |
 
-Die Abfragen stehen in `SELF_QUERIES` in `main.py`.
+Die Abfragen stehen in `SELF_QUERIES` in `queries.py`.
 
 ## `--deep`: Label-Cardinality der Top-Metriken
 

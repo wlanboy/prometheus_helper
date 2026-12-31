@@ -19,21 +19,15 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 import requests
-import urllib3
-from dotenv import find_dotenv, load_dotenv
 from prometheus_client.openmetrics.parser import (
     text_string_to_metric_families as parse_openmetrics,
 )
 from prometheus_client.parser import text_string_to_metric_families
+from prometheus_client.samples import Sample
 
-from main import (
-    DEFAULT_TIMEOUT,
-    DEFAULT_TOP_N,
-    EXIT_FAIL_ON,
-    positive_float,
-    positive_int,
-    str_to_bool,
-)
+from cli import EXIT_FAIL_ON, add_connection_args, add_top_n_arg, positive_int
+from client import ConnectionSettings, load_dotenv_file
+from collect import DEFAULT_TOP_N
 
 DEFAULT_MAX_BUCKETS = 30
 DEFAULT_MAX_LABEL_VALUES = 100
@@ -152,6 +146,17 @@ class Finding:
     category: str = CARDINALITY
 
 
+@dataclass(frozen=True)
+class Thresholds:
+    """Ab diesen Werten meldet die Analyse einen Fund."""
+
+    max_buckets: int = DEFAULT_MAX_BUCKETS
+    max_label_values: int = DEFAULT_MAX_LABEL_VALUES
+    max_family_series: int = DEFAULT_MAX_FAMILY_SERIES
+    max_value_length: int = DEFAULT_MAX_VALUE_LENGTH
+    max_total_series: int = DEFAULT_MAX_TOTAL_SERIES
+
+
 @dataclass
 class Analysis:
     families: list[FamilyStats]
@@ -177,6 +182,42 @@ def is_openmetrics(text: str) -> bool:
     return text.rstrip().endswith(OPENMETRICS_EOF)
 
 
+def _record_sample(stats: FamilyStats, sample: Sample) -> None:
+    """Uebernimmt Buckets, Summen und Counter-Staende eines Samples."""
+    stats.sample_count += 1
+    if sample.name.endswith("_bucket") and "le" in sample.labels:
+        try:
+            bound = float(sample.labels["le"])
+        except ValueError:
+            return
+        stats.buckets[series_key(sample.labels)][bound] = sample.value
+    elif sample.name.endswith("_sum") and stats.type == "histogram":
+        stats.sums[series_key(sample.labels)] = sample.value
+    elif stats.type == "counter" and not sample.name.endswith("_created"):
+        stats.counter_series += 1
+        if sample.value != 0:
+            stats.counter_nonzero += 1
+
+
+def _record_labels(stats: FamilyStats, labels: dict[str, str], max_value_length: int) -> None:
+    """Sammelt je Label die Werte und prueft jeden neuen Wert einmal."""
+    for label, value in labels.items():
+        if label in STRUCTURAL_LABELS:
+            continue
+        label_stats = stats.labels.setdefault(label, LabelStats(name=label))
+        if value == "":
+            label_stats.empty_series.add(series_key(labels))
+        if value in label_stats.values:
+            continue
+        label_stats.values.add(value)
+        if len(value) > max_value_length:
+            label_stats.long_values += 1
+        for category in classify_value(value):
+            label_stats.suspicious_counts[category] += 1
+            if len(label_stats.suspicious[category]) < EXAMPLE_COUNT:
+                label_stats.suspicious[category].append(value)
+
+
 def parse_families(text: str, max_value_length: int = DEFAULT_MAX_VALUE_LENGTH) -> list[FamilyStats]:
     # Gespeicherte Dateien koennen OpenMetrics sein, dort zerlegt der 0.0.4-Parser Counter in zwei Metriken
     parser = parse_openmetrics if is_openmetrics(text) else text_string_to_metric_families
@@ -189,35 +230,8 @@ def parse_families(text: str, max_value_length: int = DEFAULT_MAX_VALUE_LENGTH) 
     for family in parsed:
         stats = FamilyStats(name=family.name, type=family.type)
         for sample in family.samples:
-            stats.sample_count += 1
-            if sample.name.endswith("_bucket") and "le" in sample.labels:
-                try:
-                    bound = float(sample.labels["le"])
-                except ValueError:
-                    bound = None
-                if bound is not None:
-                    stats.buckets[series_key(sample.labels)][bound] = sample.value
-            elif sample.name.endswith("_sum") and family.type == "histogram":
-                stats.sums[series_key(sample.labels)] = sample.value
-            elif family.type == "counter" and not sample.name.endswith("_created"):
-                stats.counter_series += 1
-                if sample.value != 0:
-                    stats.counter_nonzero += 1
-            for label, value in sample.labels.items():
-                if label in STRUCTURAL_LABELS:
-                    continue
-                label_stats = stats.labels.setdefault(label, LabelStats(name=label))
-                if value == "":
-                    label_stats.empty_series.add(series_key(sample.labels))
-                if value in label_stats.values:
-                    continue
-                label_stats.values.add(value)
-                if len(value) > max_value_length:
-                    label_stats.long_values += 1
-                for category in classify_value(value):
-                    label_stats.suspicious_counts[category] += 1
-                    if len(label_stats.suspicious[category]) < EXAMPLE_COUNT:
-                        label_stats.suspicious[category].append(value)
+            _record_sample(stats, sample)
+            _record_labels(stats, sample.labels, max_value_length)
         families.append(stats)
     return families
 
@@ -227,39 +241,37 @@ def label_breakdown(family: FamilyStats) -> str:
     return ", ".join(f"{label.name}={len(label.values)}" for label in labels)
 
 
-def check_cardinality(
-    family: FamilyStats, max_buckets: int, max_label_values: int, max_family_series: int
-) -> list[Finding]:
+def check_cardinality(family: FamilyStats, thresholds: Thresholds) -> list[Finding]:
     findings: list[Finding] = []
-    if family.max_buckets > max_buckets:
+    if family.max_buckets > thresholds.max_buckets:
         findings.append(
             Finding(
                 "BUCKETS",
                 family.name,
                 f"{family.max_buckets} Buckets je Histogramm, {family.histogram_count} Histogramm(e) "
-                f"= {family.bucket_samples} Bucket-Serien (Grenze {max_buckets}). "
+                f"= {family.bucket_samples} Bucket-Serien (Grenze {thresholds.max_buckets}). "
                 "percentiles-histogram abschalten oder service-level-objectives/"
                 "minimum-/maximum-expected-value setzen",
             )
         )
-    if family.sample_count > max_family_series:
+    if family.sample_count > thresholds.max_family_series:
         # Die Zahl der Werte je Label zeigt, welche Labels die Serienzahl vervielfachen
         breakdown = label_breakdown(family)
         findings.append(
             Finding(
                 "SERIEN",
                 family.name,
-                f"{family.sample_count} Serien in einer Metrik (Grenze {max_family_series})"
+                f"{family.sample_count} Serien in einer Metrik (Grenze {thresholds.max_family_series})"
                 + (f", Werte je Label: {breakdown}" if breakdown else ""),
             )
         )
     for label in family.labels.values():
-        if len(label.values) > max_label_values:
+        if len(label.values) > thresholds.max_label_values:
             findings.append(
                 Finding(
                     "LABEL",
                     family.name,
-                    f"Label '{label.name}' hat {len(label.values)} verschiedene Werte (Grenze {max_label_values})",
+                    f"Label '{label.name}' hat {len(label.values)} verschiedene Werte (Grenze {thresholds.max_label_values})",
                 )
             )
         if _ID_LABEL_NAME.search(label.name):
@@ -425,34 +437,28 @@ def companion_max_families(families: list[FamilyStats]) -> set[str]:
     }
 
 
-def check_total_series(families: list[FamilyStats], max_total_series: int) -> list[Finding]:
+def check_total_series(families: list[FamilyStats], thresholds: Thresholds) -> list[Finding]:
     total = sum(family.sample_count for family in families)
-    if total <= max_total_series:
+    if total <= thresholds.max_total_series:
         return []
     return [
         Finding(
             "GESAMT",
             "(alle Metriken)",
-            f"{total} Serien am Endpunkt (Grenze {max_total_series}). Die Ranglisten zeigen, "
+            f"{total} Serien am Endpunkt (Grenze {thresholds.max_total_series}). Die Ranglisten zeigen, "
             "welche Metriken den groessten Anteil haben",
         )
     ]
 
 
-def find_problems(
-    families: list[FamilyStats],
-    max_buckets: int = DEFAULT_MAX_BUCKETS,
-    max_label_values: int = DEFAULT_MAX_LABEL_VALUES,
-    max_family_series: int = DEFAULT_MAX_FAMILY_SERIES,
-    max_total_series: int = DEFAULT_MAX_TOTAL_SERIES,
-) -> list[Finding]:
-    findings = check_total_series(families, max_total_series)
+def find_problems(families: list[FamilyStats], thresholds: Thresholds) -> list[Finding]:
+    findings = check_total_series(families, thresholds)
     # Die _max-Gauge hat dieselben Labels wie ihr Timer, jeder Fund stuende sonst doppelt im Bericht
     companions = companion_max_families(families)
     for family in families:
         if family.name in companions:
             continue
-        findings += check_cardinality(family, max_buckets, max_label_values, max_family_series)
+        findings += check_cardinality(family, thresholds)
         findings += check_bucket_ranges(family)
         findings += check_label_quality(family)
         findings += check_unit(family)
@@ -460,41 +466,20 @@ def find_problems(
     return findings
 
 
-def analyze(
-    text: str,
-    max_buckets: int = DEFAULT_MAX_BUCKETS,
-    max_label_values: int = DEFAULT_MAX_LABEL_VALUES,
-    max_family_series: int = DEFAULT_MAX_FAMILY_SERIES,
-    max_value_length: int = DEFAULT_MAX_VALUE_LENGTH,
-    max_total_series: int = DEFAULT_MAX_TOTAL_SERIES,
-) -> Analysis:
-    families = parse_families(text, max_value_length=max_value_length)
-    findings = find_problems(
-        families,
-        max_buckets=max_buckets,
-        max_label_values=max_label_values,
-        max_family_series=max_family_series,
-        max_total_series=max_total_series,
-    )
-    return Analysis(families=families, findings=findings)
+def analyze(text: str, thresholds: Thresholds | None = None) -> Analysis:
+    thresholds = thresholds or Thresholds()
+    families = parse_families(text, max_value_length=thresholds.max_value_length)
+    return Analysis(families=families, findings=find_problems(families, thresholds))
 
 
-def fetch_metrics(
-    url: str,
-    user: str | None = None,
-    password: str | None = None,
-    token: str | None = None,
-    verify: bool | str = True,
-    timeout: float = DEFAULT_TIMEOUT,
-) -> str:
-    headers = {"Accept": ACCEPT_HEADER}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    auth = (user, password) if user and password and not token else None
-    if verify is False:
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+def fetch_metrics(url: str, settings: ConnectionSettings | None = None) -> str:
+    settings = settings or ConnectionSettings()
+    headers = {"Accept": ACCEPT_HEADER, **settings.auth_headers}
+    settings.silence_insecure_warning()
     try:
-        response = requests.get(url, headers=headers, auth=auth, verify=verify, timeout=timeout)
+        response = requests.get(
+            url, headers=headers, auth=settings.basic_auth, verify=settings.verify, timeout=settings.timeout
+        )
     except requests.exceptions.RequestException as exc:
         raise MetricsError(f"Verbindung zu {url} fehlgeschlagen: {exc}") from exc
     if response.status_code in (401, 403):
@@ -508,38 +493,34 @@ def fetch_metrics(
     return response.text
 
 
-def read_source(args: argparse.Namespace) -> str:
-    if args.file:
-        try:
-            if args.file == "-":
-                return sys.stdin.read()
-            with open(args.file, encoding="utf-8") as handle:
-                return handle.read()
-        except OSError as exc:
-            raise MetricsError(f"Datei {args.file} nicht lesbar: {exc}") from exc
+def read_file(path: str) -> str:
+    """Liest Metriken aus einer Datei, "-" steht fuer stdin."""
+    try:
+        if path == "-":
+            return sys.stdin.read()
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise MetricsError(f"Datei {path} nicht lesbar: {exc}") from exc
 
-    load_dotenv(dotenv_path=args.env_file or find_dotenv(usecwd=True))
+
+def read_endpoint(args: argparse.Namespace) -> str:
+    load_dotenv_file(args.env_file)
     url = args.url or os.getenv("SPRING_METRICS_URL")
     if not url:
         raise MetricsError("Keine URL angegeben (Argument, SPRING_METRICS_URL oder --file).")
-    user = os.getenv("SPRING_METRICS_USER") or None
-    password = os.getenv("SPRING_METRICS_PASSWORD") or None
-    token = os.getenv("SPRING_METRICS_TOKEN") or None
+    settings = ConnectionSettings.from_env("SPRING_METRICS")
     # Ohne diese Pruefung liefe der Abruf ohne Auth und endete in einem irrefuehrenden HTTP 401
-    if not token and bool(user) != bool(password):
+    if not settings.token and bool(settings.user) != bool(settings.password):
         raise MetricsError("SPRING_METRICS_USER und SPRING_METRICS_PASSWORD muessen beide gesetzt sein.")
-    verify_ssl = False if args.insecure else str_to_bool(os.getenv("SPRING_METRICS_VERIFY_SSL", "true"))
-    ca_bundle = args.ca_file or os.getenv("SPRING_METRICS_CA_BUNDLE") or None
-    if verify_ssl and ca_bundle and not os.path.isfile(ca_bundle):
-        raise MetricsError(f"CA-Bundle {ca_bundle} existiert nicht.")
-    return fetch_metrics(
-        url,
-        user=user,
-        password=password,
-        token=token,
-        verify=ca_bundle if verify_ssl and ca_bundle else verify_ssl,
-        timeout=args.timeout,
-    )
+    settings = settings.with_overrides(insecure=args.insecure, ca_file=args.ca_file, timeout=args.timeout)
+    if settings.missing_ca_bundle:
+        raise MetricsError(f"CA-Bundle {settings.missing_ca_bundle} existiert nicht.")
+    return fetch_metrics(url, settings)
+
+
+def read_source(args: argparse.Namespace) -> str:
+    return read_file(args.file) if args.file else read_endpoint(args)
 
 
 def print_report(analysis: Analysis, top_n: int = DEFAULT_TOP_N) -> None:
@@ -589,18 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument(
         "--file", help="Metriken aus einer Datei lesen statt per HTTP ('-' fuer stdin, 0.0.4 oder OpenMetrics)"
     )
-    parser.add_argument(
-        "--env-file",
-        help="Pfad zu einer .env-Datei (Standard: .env im aktuellen Verzeichnis oder einem uebergeordneten)",
-    )
-    parser.add_argument("--insecure", action="store_true", help="SSL-Zertifikatspruefung deaktivieren")
-    parser.add_argument("--ca-file", help="CA-Bundle fuer die Zertifikatspruefung (ueberschreibt SPRING_METRICS_CA_BUNDLE)")
-    parser.add_argument(
-        "--timeout",
-        type=positive_float,
-        default=DEFAULT_TIMEOUT,
-        help=f"Timeout des HTTP-Requests in Sekunden (Standard: {DEFAULT_TIMEOUT:g})",
-    )
+    add_connection_args(parser, "SPRING_METRICS")
     parser.add_argument(
         "--max-buckets",
         type=positive_int,
@@ -631,12 +601,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_TOTAL_SERIES,
         help=f"Auffaellig ab so vielen Serien am gesamten Endpunkt (Standard: {DEFAULT_MAX_TOTAL_SERIES})",
     )
-    parser.add_argument(
-        "--top-n",
-        type=positive_int,
-        default=DEFAULT_TOP_N,
-        help=f"Anzahl der Eintraege je Rangliste (Standard: {DEFAULT_TOP_N})",
-    )
+    add_top_n_arg(parser)
     parser.add_argument(
         "--fail-on-findings",
         action="store_true",
@@ -648,14 +613,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     try:
-        analysis = analyze(
-            read_source(args),
+        thresholds = Thresholds(
             max_buckets=args.max_buckets,
             max_label_values=args.max_label_values,
             max_family_series=args.max_series,
             max_value_length=args.max_value_length,
             max_total_series=args.max_total_series,
         )
+        analysis = analyze(read_source(args), thresholds)
     except MetricsError as exc:
         print(f"Fehler: {exc}", file=sys.stderr)
         sys.exit(1)

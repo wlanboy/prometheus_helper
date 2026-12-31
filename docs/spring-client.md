@@ -15,6 +15,7 @@ Eine URL und `--file` schließen sich aus.
 
 - **URL:** als Argument oder aus `SPRING_METRICS_URL`.
 - **Datei:** `--file metrics.txt`, `-` liest von stdin.
+- **Kodierung:** UTF-8. Eine Datei oder Eingabe in anderer Kodierung beendet das Skript mit Exit-Code 1.
 - **Format:** Textformat 0.0.4 oder OpenMetrics. OpenMetrics erkennt das Skript an der letzten Zeile `# EOF`.
 - Beim HTTP-Abruf sendet das Skript `Accept: text/plain;version=0.0.4`, weil Spring sonst je nach Header OpenMetrics liefert.
 - Antworten mit HTML-Inhalt (typisch bei SSO-Loginseiten) und HTTP 401/403 sind Fehler.

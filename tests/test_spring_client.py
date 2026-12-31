@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 import requests
+
+from client import ConnectionSettings
 
 # spring-client.py ist wegen des Bindestrichs nicht per import ladbar
 _PATH = Path(__file__).resolve().parent.parent / "spring-client.py"
@@ -48,21 +51,21 @@ def test_clean_endpoint_has_no_findings():
 
 def test_bucket_bomb_is_reported():
     text = exposition(histogram("http_server_requests_seconds", "/users/{id}", 80))
-    analysis = spring_client.analyze(text, max_buckets=30)
+    analysis = spring_client.analyze(text, spring_client.Thresholds(max_buckets=30))
     assert kinds(analysis) == ["BUCKETS"]
     assert "81 Buckets" in analysis.findings[0].message
 
 
 def test_le_and_quantile_are_not_counted_as_labels():
     text = exposition(histogram("http_server_requests_seconds", "/a", 200))
-    analysis = spring_client.analyze(text, max_buckets=1000, max_label_values=5)
+    analysis = spring_client.analyze(text, spring_client.Thresholds(max_buckets=1000, max_label_values=5))
     assert "le" not in analysis.families[0].labels
     assert "LABEL" not in kinds(analysis)
 
 
 def test_label_bomb_by_value_count():
     blocks = [histogram("http_server_requests_seconds", f"/p{i}", 3) for i in range(20)]
-    analysis = spring_client.analyze(exposition(*blocks), max_label_values=10)
+    analysis = spring_client.analyze(exposition(*blocks), spring_client.Thresholds(max_label_values=10))
     assert kinds(analysis) == ["LABEL"]
     assert "'uri' hat 20" in analysis.findings[0].message
 
@@ -98,13 +101,13 @@ def test_classify_value(value, expected):
 
 def test_long_values_are_reported():
     text = "# TYPE app_info gauge\n" + f'app_info{{detail="{"x" * 50}"}} 1\n'
-    analysis = spring_client.analyze(text, max_value_length=20)
+    analysis = spring_client.analyze(text, spring_client.Thresholds(max_value_length=20))
     assert kinds(analysis) == ["LANGER-WERT"]
 
 
 def test_family_with_too_many_series():
     lines = ["# TYPE jvm_threads gauge"] + [f'jvm_threads{{state="s{i}"}} 1' for i in range(30)]
-    analysis = spring_client.analyze("\n".join(lines) + "\n", max_family_series=10, max_label_values=100)
+    analysis = spring_client.analyze("\n".join(lines) + "\n", spring_client.Thresholds(max_family_series=10, max_label_values=100))
     assert kinds(analysis) == ["SERIEN"]
 
 
@@ -125,7 +128,7 @@ def response(status=200, text="", content_type="text/plain"):
 def test_fetch_uses_bearer_token_over_basic_auth(monkeypatch):
     get = MagicMock(return_value=response(text="x 1\n"))
     monkeypatch.setattr(spring_client.requests, "get", get)
-    assert spring_client.fetch_metrics("http://app/m", user="u", password="p", token="t") == "x 1\n"
+    assert spring_client.fetch_metrics("http://app/m", ConnectionSettings("u", "p", token="t")) == "x 1\n"
     kwargs = get.call_args.kwargs
     assert kwargs["headers"]["Authorization"] == "Bearer t"
     assert kwargs["auth"] is None
@@ -135,7 +138,7 @@ def test_fetch_uses_bearer_token_over_basic_auth(monkeypatch):
 def test_fetch_basic_auth(monkeypatch):
     get = MagicMock(return_value=response(text="x 1\n"))
     monkeypatch.setattr(spring_client.requests, "get", get)
-    spring_client.fetch_metrics("http://app/m", user="u", password="p")
+    spring_client.fetch_metrics("http://app/m", ConnectionSettings("u", "p"))
     assert get.call_args.kwargs["auth"] == ("u", "p")
 
 
@@ -182,6 +185,18 @@ def test_main_reads_file_and_fails_on_findings(monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "[ID-WERT]" in out
     assert "Top 5 Histogramme" in out
+
+
+@pytest.mark.parametrize("source", ["file", "-"])
+def test_main_rejects_non_utf8_input(monkeypatch, tmp_path, capsys, source):
+    path = tmp_path / "metrics.bin"
+    path.write_bytes(b"\xff\xfe")
+    if source == "-":
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(path.read_bytes()), encoding="utf-8"))
+    else:
+        source = str(path)
+    assert run_main(monkeypatch, ["--file", source]) == 1
+    assert "nicht lesbar" in capsys.readouterr().err
 
 
 def test_main_without_url_exits_with_error(monkeypatch, tmp_path, capsys):
@@ -304,7 +319,7 @@ def test_counter_never_incremented_needs_several_series():
 
 def test_series_finding_lists_label_values():
     lines = ["# TYPE g gauge"] + [f'g{{pod="p{i % 4}",uri="/u{i}"}} 1' for i in range(12)]
-    analysis = spring_client.analyze("\n".join(lines) + "\n", max_family_series=10)
+    analysis = spring_client.analyze("\n".join(lines) + "\n", spring_client.Thresholds(max_family_series=10))
     assert "Werte je Label: uri=12, pod=4" in analysis.findings[0].message
 
 
@@ -351,8 +366,8 @@ def test_max_gauge_of_summary_is_skipped():
 def test_total_series_limit():
     lines = ["# TYPE g gauge"] + [f'g{{s="v{i}"}} 1' for i in range(30)]
     text = "\n".join(lines) + "\n"
-    assert kinds(spring_client.analyze(text, max_total_series=30)) == []
-    analysis = spring_client.analyze(text, max_total_series=29)
+    assert kinds(spring_client.analyze(text, spring_client.Thresholds(max_total_series=30))) == []
+    analysis = spring_client.analyze(text, spring_client.Thresholds(max_total_series=29))
     assert kinds(analysis) == ["GESAMT"]
     assert analysis.findings[0].category == spring_client.CARDINALITY
 
@@ -420,8 +435,7 @@ def test_read_source_uses_env_file(monkeypatch, tmp_path, clean_env):
     fetch = MagicMock(return_value="x 1\n")
     monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
     assert spring_client.read_source(source_args(env, "--timeout", "3")) == "x 1\n"
-    assert fetch.call_args.args == ("http://app/m",)
-    assert fetch.call_args.kwargs == {"user": "u", "password": "p", "token": None, "verify": False, "timeout": 3.0}
+    assert fetch.call_args.args == ("http://app/m", ConnectionSettings("u", "p", verify_ssl=False, timeout=3.0))
 
 
 def test_read_source_url_argument_wins_and_ca_file_is_used(monkeypatch, tmp_path, clean_env):
@@ -431,9 +445,10 @@ def test_read_source_url_argument_wins_and_ca_file_is_used(monkeypatch, tmp_path
     fetch = MagicMock(return_value="")
     monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
     spring_client.read_source(source_args(env, "http://arg/m", "--ca-file", str(ca)))
-    assert fetch.call_args.args == ("http://arg/m",)
-    assert fetch.call_args.kwargs["verify"] == str(ca)
-    assert fetch.call_args.kwargs["token"] == "t"
+    url, settings = fetch.call_args.args
+    assert url == "http://arg/m"
+    assert settings.verify == str(ca)
+    assert settings.token == "t"
 
 
 def test_read_source_insecure_overrides_ca_file(monkeypatch, tmp_path, clean_env):
@@ -441,7 +456,7 @@ def test_read_source_insecure_overrides_ca_file(monkeypatch, tmp_path, clean_env
     fetch = MagicMock(return_value="")
     monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
     spring_client.read_source(source_args(env, "--insecure"))
-    assert fetch.call_args.kwargs["verify"] is False
+    assert fetch.call_args.args[1].verify is False
 
 
 def test_read_source_missing_ca_bundle(tmp_path, clean_env):
@@ -462,7 +477,7 @@ def test_read_source_token_without_password_is_fine(monkeypatch, tmp_path, clean
     fetch = MagicMock(return_value="")
     monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
     spring_client.read_source(source_args(env))
-    assert fetch.call_args.kwargs["token"] == "t"
+    assert fetch.call_args.args[1].token == "t"
 
 
 def test_default_env_file_is_searched_from_cwd(monkeypatch, tmp_path, clean_env):
@@ -473,4 +488,4 @@ def test_default_env_file_is_searched_from_cwd(monkeypatch, tmp_path, clean_env)
     fetch = MagicMock(return_value="")
     monkeypatch.setattr(spring_client, "fetch_metrics", fetch)
     spring_client.read_source(spring_client.build_parser().parse_args([]))
-    assert fetch.call_args.args == ("http://cwd/m",)
+    assert fetch.call_args.args[0] == "http://cwd/m"

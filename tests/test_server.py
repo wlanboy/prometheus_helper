@@ -9,13 +9,13 @@ import pytest
 from conftest import FakeClient, sample
 from prometheus_client import CollectorRegistry, Gauge
 
-from main import PrometheusError
+from client import PrometheusError
+from models import parse_duration_to_seconds
 from server import (
     LLMS_TXT_PATH,
     CachingCollector,
     PrometheusHelperCollector,
     make_app,
-    parse_duration_to_seconds,
     start_server,
 )
 

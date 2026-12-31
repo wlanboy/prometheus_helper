@@ -2,13 +2,15 @@
 
 ## Umgebung
 
-Das Projekt nutzt [uv](https://docs.astral.sh/uv/). Die Python-Version steht in `.python-version` (3.14), `pyproject.toml` verlangt mindestens 3.11.
+Das Projekt nutzt [uv](https://docs.astral.sh/uv/). Die Python-Version steht in `.python-version` (3.14), `pyproject.toml` verlangt mindestens diese Version. Das Docker-Image nutzt sie ebenfalls (`PYTHON_TAG` im `Dockerfile`).
 
 ```bash
 uv sync
 ```
 
-Laufzeit-Abhängigkeiten: `requests`, `python-dotenv`, `prometheus-client`. Dev-Gruppe: `pytest`, `ruff`, `pyright`.
+Laufzeit-Abhängigkeiten: `requests`, `python-dotenv`, `prometheus-client`, `pyyaml`. Dev-Gruppe: `pytest`, `ruff`, `pyright`, `types-pyyaml`.
+
+Nach Änderungen an den Laufzeit-Abhängigkeiten die `requirements.txt` für das Docker-Image neu erzeugen. Der Befehl steht in ihrer Kopfzeile.
 
 ## Prüfungen
 
@@ -25,9 +27,10 @@ Genau diese drei Schritte führt auch `.github/workflows/ci.yml` bei Push auf `m
 | Datei | Gegenstand |
 |---|---|
 | `tests/test_main.py` | Client, Target-Auswertung, Median-Schwelle, Remote-Write, `--key-label`, `--fail-on`, Berichte |
+| `tests/test_analysis.py` | Scrape-Prüfungen, Konfiguration, Regeln, Alerts, Server-Info, Eigenmetriken |
 | `tests/test_server.py` | Collector, Cache-Modus, Fehlerverhalten je Abschnitt, Dauer-Parser |
 | `tests/test_spring_client.py` | Parser, alle Fundarten, Schwellen, Abruf, Exit-Codes |
-| `tests/conftest.py` | gemeinsame Testhilfen (Fake-Client, Beispiel-Serien) |
+| `tests/conftest.py` | gemeinsame Testhilfen (Fake-Client, Beispiel-Serien, Fixture `use_main`) |
 
 `pytest` findet die Module über `pythonpath = ["."]`. Die Tests laufen ohne laufenden Prometheus.
 
@@ -35,9 +38,20 @@ Genau diese drei Schritte führt auch `.github/workflows/ci.yml` bei Push auf `m
 
 | Datei | Aufgabe |
 |---|---|
-| `main.py` | `PrometheusClient`, Datenklassen, Abfragefunktionen (`collect_*`), Ausgabe (`print_*`), `SELF_QUERIES` für die Eigenmetriken, gemeinsame Argumente. Die anderen Skripte importieren daraus |
+| `main.py` | Einstieg für den einmaligen Report |
 | `server.py` | `PrometheusHelperCollector` (Live-Abfrage), `CachingCollector` (Hintergrund-Thread), HTTP-Server |
 | `spring-client.py` | Parser für das Textformat, Prüfungen je Fundart, Bericht |
+| `client.py` | `PrometheusClient`, `ConnectionSettings` (Anmeldung und TLS, auch für `spring-client.py`), Laden der Konfiguration |
+| `models.py` | Datenklassen, Aufzählungen (`Health`, `Condition`, `ValueKind`), Umrechnung von Zeiten und Größen |
+| `queries.py` | `SELF_QUERIES` für die Eigenmetriken |
+| `collect.py` | Abfragefunktionen (`collect_*`) |
+| `checks.py` | Bewertung: Median-Schwellen, Scrape-Prüfungen, Probleme aus Eigenmetriken |
+| `report.py` | Textausgabe (`print_*`) |
+| `cli.py` | gemeinsame Argumente, `--fail-on`, Exit-Codes |
+
+Ein neues Modul muss auch in die `COPY`-Zeile des `Dockerfile`.
+
+Eine neue Target-Metrik braucht das Feld in `TargetStatus`, seine Befüllung in `collect.py`, je einen Eintrag in `TARGET_GAUGES` (`server.py`) und `_target_columns` (`report.py`) sowie die Doku.
 
 `spring-client.py` hat einen Bindestrich im Namen und lässt sich deshalb nicht per `import` laden. Die Tests laden es über den Dateipfad.
 

@@ -6,10 +6,10 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 from prometheus_client import make_wsgi_app
@@ -17,53 +17,145 @@ from prometheus_client.core import REGISTRY, GaugeMetricFamily
 from prometheus_client.exposition import ThreadingWSGIServer
 from prometheus_client.registry import Collector
 
-from main import (
+from cli import add_common_args, create_client_or_exit, non_negative_float
+from client import PrometheusClient, PrometheusError
+from collect import (
     DEFAULT_TOP_N,
-    SELF_QUERIES,
-    AlertsStatus,
-    PrometheusClient,
-    PrometheusError,
-    RuntimeStatus,
-    TsdbStatus,
-    add_common_args,
     apply_sample_limits,
     collect_alerts,
-    collect_build_status,
     collect_dropped_targets,
     collect_rules,
     collect_runtime_status,
     collect_scrape_config,
     collect_self_metrics,
+    collect_server_status,
     collect_target_status,
     collect_tsdb_status,
-    create_client_or_exit,
+)
+from models import (
+    AlertsStatus,
+    RuntimeStatus,
+    TargetStatus,
+    TsdbStatus,
+    TsdbTopEntry,
     parse_duration_to_seconds,
     parse_timestamp,
 )
+from queries import SELF_QUERIES
 
 T = TypeVar("T")
 
-class PrometheusHelperCollector:
-    def __init__(self, client: PrometheusClient, top_n: int = DEFAULT_TOP_N, key_labels: tuple[str, ...] = ()):
-        self.client = client
-        self.top_n = top_n
-        self.key_labels = key_labels
-        # start_http_server bedient Scrapes in mehreren Threads, die sich die requests.Session des Clients
-        # teilen. Der Lock serialisiert die Abrufe im Live-Modus (--refresh-interval 0)
-        self._lock = threading.Lock()
+SECTIONS = "targets, config, dropped_targets, tsdb, runtime, rules, alerts, self, build"
 
-    def describe(self):
-        # Verhindert, dass REGISTRY.register() fuer die Namenspruefung einen kompletten Abruf ausloest
-        return []
 
-    @staticmethod
-    def _fetch(
-        section: str,
-        fetch: Callable[[list[PrometheusError]], T],
-        default: T,
-        success: GaugeMetricFamily,
-        duration: GaugeMetricFamily,
-    ) -> T:
+class TargetGauge(NamedTuple):
+    name: str
+    help: str
+    value: Callable[[TargetStatus, datetime], float | None]
+
+
+# Je Target-Metrik ein Eintrag. Deklaration, Befuellung und Ausgabe ergeben sich daraus
+TARGET_GAUGES = (
+    TargetGauge(
+        "prometheus_helper_target_up",
+        "Health-Status eines Scrape-Targets (1 = up, 0 = nicht up)",
+        lambda s, _now: s.up_value,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_label_count",
+        "Anzahl Labels eines Scrape-Targets nach dem Relabeling",
+        lambda s, _now: s.label_count,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_discovered_label_count",
+        "Anzahl Labels eines Scrape-Targets vor dem Relabeling (discoveredLabels)",
+        lambda s, _now: s.discovered_label_count,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_relabel_dropped_labels",
+        "Anzahl der durch Relabeling entfernten Labels (discoveredLabels - labels)",
+        lambda s, _now: s.relabel_dropped_labels,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_metric_count",
+        "Anzahl gescrapter Samples eines Targets (scrape_samples_scraped)",
+        lambda s, _now: s.metric_count,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_metric_count_post_relabeling",
+        "Anzahl gespeicherter Samples eines Targets nach metric_relabel_configs (scrape_samples_post_metric_relabeling)",
+        lambda s, _now: s.metric_count_post_relabel,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_scrape_duration_seconds",
+        "Dauer des letzten Scrapes eines Targets in Sekunden",
+        lambda s, _now: s.scrape_duration,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_series_added",
+        "Neue Serien beim letzten Scrape eines Targets (scrape_series_added)",
+        lambda s, _now: s.series_added,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_last_scrape_error",
+        "1 wenn beim letzten Scrape ein Fehler auftrat, sonst 0 (Fehlertext: main.py)",
+        lambda s, _now: float(s.is_failing),
+    ),
+    TargetGauge(
+        "prometheus_helper_target_last_scrape_age_seconds",
+        "Sekunden seit dem letzten Scrape eines Targets (nur gescrapte Targets)",
+        lambda s, now: s.scrape_age(now),
+    ),
+    TargetGauge(
+        "prometheus_helper_target_scrape_interval_seconds",
+        "Scrape-Intervall eines Targets in Sekunden",
+        lambda s, _now: s.scrape_interval,
+    ),
+    TargetGauge(
+        "prometheus_helper_target_sample_limit_ratio",
+        "Gespeicherte Samples im Verhaeltnis zum sample_limit des Jobs (nur Jobs mit Limit)",
+        lambda s, _now: s.sample_limit_usage(),
+    ),
+)
+
+
+def _gauge(name: str, help_text: str, value: float | None = None) -> GaugeMetricFamily:
+    """Gauge ohne Labels. Ohne Wert bleibt die Familie leer."""
+    family = GaugeMetricFamily(name, help_text)
+    if value is not None:
+        family.add_metric([], value)
+    return family
+
+
+def _top_entries_gauge(name: str, help_text: str, entries: list[TsdbTopEntry]) -> GaugeMetricFamily:
+    family = GaugeMetricFamily(name, help_text, labels=["name"])
+    for entry in entries:
+        if entry.value is None:
+            continue
+        try:
+            value = float(entry.value)
+        except (TypeError, ValueError):
+            continue
+        family.add_metric([entry.name], value)
+    return family
+
+
+class SectionMetrics:
+    """Erfasst je Abschnitt, ob die Abfrage erfolgreich war und wie lange sie gedauert hat."""
+
+    def __init__(self):
+        self.success = GaugeMetricFamily(
+            "prometheus_helper_scrape_success",
+            f"1 wenn die Abfrage des Abschnitts ({SECTIONS}) vollstaendig erfolgreich war, sonst 0",
+            labels=["section"],
+        )
+        self.duration = GaugeMetricFamily(
+            "prometheus_helper_scrape_duration_seconds",
+            f"Dauer der Abfrage eines Abschnitts ({SECTIONS}) in Sekunden",
+            labels=["section"],
+        )
+
+    def fetch(self, section: str, fetch: Callable[[list[PrometheusError]], T], default: T) -> T:
         """Fuehrt fetch aus und erfasst Dauer und Erfolg. fetch kann Teilfehler in die uebergebene Liste
         eintragen, ohne abzubrechen; auch dann gilt der Abschnitt als nicht erfolgreich."""
         errors: list[PrometheusError] = []
@@ -80,9 +172,23 @@ class PrometheusHelperCollector:
             print(f"Unerwarteter Fehler beim Abfragen von '{section}': {exc!r}", file=sys.stderr)
             errors.append(PrometheusError(repr(exc)))
             result = default
-        duration.add_metric([section], time.perf_counter() - start)
-        success.add_metric([section], 0.0 if errors else 1.0)
+        self.duration.add_metric([section], time.perf_counter() - start)
+        self.success.add_metric([section], 0.0 if errors else 1.0)
         return result
+
+
+class PrometheusHelperCollector:
+    def __init__(self, client: PrometheusClient, top_n: int = DEFAULT_TOP_N, key_labels: tuple[str, ...] = ()):
+        self.client = client
+        self.top_n = top_n
+        self.key_labels = key_labels
+        # start_http_server bedient Scrapes in mehreren Threads, die sich die requests.Session des Clients
+        # teilen. Der Lock serialisiert die Abrufe im Live-Modus (--refresh-interval 0)
+        self._lock = threading.Lock()
+
+    def describe(self):
+        # Verhindert, dass REGISTRY.register() fuer die Namenspruefung einen kompletten Abruf ausloest
+        return []
 
     def collect(self) -> Iterable:
         # Erst vollstaendig unter dem Lock abfragen, dann ausliefern, damit der Lock nicht ueber yield
@@ -91,292 +197,143 @@ class PrometheusHelperCollector:
             families = list(self._collect())
         yield from families
 
-    def _collect(self) -> Iterable:
-        scrape_success = GaugeMetricFamily(
-            "prometheus_helper_scrape_success",
-            "1 wenn die Abfrage des Abschnitts (targets, config, dropped_targets, tsdb, runtime, rules, alerts, self, build) vollstaendig erfolgreich war, sonst 0",
-            labels=["section"],
-        )
-        scrape_duration = GaugeMetricFamily(
-            "prometheus_helper_scrape_duration_seconds",
-            "Dauer der Abfrage eines Abschnitts (targets, tsdb, runtime) in Sekunden",
-            labels=["section"],
-        )
+    def _collect(self) -> Iterator[GaugeMetricFamily]:
+        sections = SectionMetrics()
+        for collect_section in (
+            self._collect_targets,
+            self._collect_dropped_targets,
+            self._collect_tsdb,
+            self._collect_runtime,
+            self._collect_rules,
+            self._collect_alerts,
+            self._collect_self_metrics,
+            self._collect_server_status,
+        ):
+            yield from collect_section(sections)
+        yield sections.success
+        yield sections.duration
 
-        target_labels_names = ["job", "instance", *self.key_labels]
-        target_up = GaugeMetricFamily(
-            "prometheus_helper_target_up",
-            "Health-Status eines Scrape-Targets (1 = up, 0 = nicht up)",
-            labels=target_labels_names,
+    def _collect_targets(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        statuses = sections.fetch(
+            "targets", lambda errors: collect_target_status(self.client, errors, self.key_labels), []
         )
-        target_info = GaugeMetricFamily(
-            "prometheus_helper_target_info",
-            "Herkunft eines Targets (source = scrape oder remote_write), Wert immer 1",
-            labels=[*target_labels_names, "source"],
-        )
-        target_labels = GaugeMetricFamily(
-            "prometheus_helper_target_label_count",
-            "Anzahl Labels eines Scrape-Targets nach dem Relabeling",
-            labels=target_labels_names,
-        )
-        target_discovered_labels = GaugeMetricFamily(
-            "prometheus_helper_target_discovered_label_count",
-            "Anzahl Labels eines Scrape-Targets vor dem Relabeling (discoveredLabels)",
-            labels=target_labels_names,
-        )
-        target_relabel_dropped_labels = GaugeMetricFamily(
-            "prometheus_helper_target_relabel_dropped_labels",
-            "Anzahl der durch Relabeling entfernten Labels (discoveredLabels - labels)",
-            labels=target_labels_names,
-        )
-        target_metrics = GaugeMetricFamily(
-            "prometheus_helper_target_metric_count",
-            "Anzahl gescrapter Samples eines Targets (scrape_samples_scraped)",
-            labels=target_labels_names,
-        )
-        target_metrics_post_relabel = GaugeMetricFamily(
-            "prometheus_helper_target_metric_count_post_relabeling",
-            "Anzahl gespeicherter Samples eines Targets nach metric_relabel_configs (scrape_samples_post_metric_relabeling)",
-            labels=target_labels_names,
-        )
-        target_duration = GaugeMetricFamily(
-            "prometheus_helper_target_scrape_duration_seconds",
-            "Dauer des letzten Scrapes eines Targets in Sekunden",
-            labels=target_labels_names,
-        )
-        target_series_added = GaugeMetricFamily(
-            "prometheus_helper_target_series_added",
-            "Neue Serien beim letzten Scrape eines Targets (scrape_series_added)",
-            labels=target_labels_names,
-        )
-        target_last_error = GaugeMetricFamily(
-            "prometheus_helper_target_last_scrape_error",
-            "1 wenn beim letzten Scrape ein Fehler auftrat, sonst 0 (Fehlertext: main.py)",
-            labels=target_labels_names,
-        )
-
-        target_age = GaugeMetricFamily(
-            "prometheus_helper_target_last_scrape_age_seconds",
-            "Sekunden seit dem letzten Scrape eines Targets (nur gescrapte Targets)",
-            labels=target_labels_names,
-        )
-        target_limit_ratio = GaugeMetricFamily(
-            "prometheus_helper_target_sample_limit_ratio",
-            "Gespeicherte Samples im Verhaeltnis zum sample_limit des Jobs (nur Jobs mit Limit)",
-            labels=target_labels_names,
-        )
-        target_interval = GaugeMetricFamily(
-            "prometheus_helper_target_scrape_interval_seconds",
-            "Scrape-Intervall eines Targets in Sekunden",
-            labels=target_labels_names,
-        )
-
-        statuses = self._fetch(
-            "targets",
-            lambda errors: collect_target_status(self.client, errors, self.key_labels),
-            [],
-            scrape_success,
-            scrape_duration,
-        )
-        jobs = self._fetch(
-            "config", lambda _errors: collect_scrape_config(self.client), None, scrape_success, scrape_duration
-        )
+        jobs = sections.fetch("config", lambda _errors: collect_scrape_config(self.client), None)
         if jobs is not None:
             apply_sample_limits(statuses, jobs)
         now = datetime.now(UTC)
 
+        label_names = ["job", "instance", *self.key_labels]
+        info = GaugeMetricFamily(
+            "prometheus_helper_target_info",
+            "Herkunft eines Targets (source = scrape oder remote_write), Wert immer 1",
+            labels=[*label_names, "source"],
+        )
+        gauges = [(spec, GaugeMetricFamily(spec.name, spec.help, labels=label_names)) for spec in TARGET_GAUGES]
         seen: set[tuple[str, ...]] = set()
         for s in statuses:
-            key = [s.job, s.instance, *s.key_values]
+            key = (s.job, s.instance, *s.key_values)
             # Gleiche Label-Sets doppelt auszugeben, verwirft Prometheus beim Scrape als Duplikat.
             # Die Warnung dazu kommt aus collect_target_status.
-            if tuple(key) in seen:
+            if key in seen:
                 continue
-            seen.add(tuple(key))
-            target_info.add_metric([*key, s.source], 1.0)
-            # n/a: Remote-Write-Target ohne up-Serie; unknown: Target noch nicht gescrapt (z.B. direkt nach
-            # einem Reload). Ein Wert 0 wuerde hier faelschlich "down" melden
-            if s.health not in ("n/a", "unknown"):
-                target_up.add_metric(key, 1.0 if s.health == "up" else 0.0)
-            if s.label_count is not None:
-                target_labels.add_metric(key, s.label_count)
-            if s.discovered_label_count is not None:
-                target_discovered_labels.add_metric(key, s.discovered_label_count)
-            if s.relabel_dropped_labels is not None:
-                target_relabel_dropped_labels.add_metric(key, s.relabel_dropped_labels)
-            if s.metric_count is not None:
-                target_metrics.add_metric(key, s.metric_count)
-            if s.metric_count_post_relabel is not None:
-                target_metrics_post_relabel.add_metric(key, s.metric_count_post_relabel)
-            if s.scrape_duration is not None:
-                target_duration.add_metric(key, s.scrape_duration)
-            if s.series_added is not None:
-                target_series_added.add_metric(key, s.series_added)
-            target_last_error.add_metric(
-                key, 1.0 if s.last_error or s.health == "down" else 0.0
-            )
-            age = s.scrape_age(now)
-            if age is not None:
-                target_age.add_metric(key, age)
-            if s.scrape_interval is not None:
-                target_interval.add_metric(key, s.scrape_interval)
-            usage = s.sample_limit_usage()
-            if usage is not None:
-                target_limit_ratio.add_metric(key, usage)
+            seen.add(key)
+            info.add_metric([*key, s.source], 1.0)
+            for spec, family in gauges:
+                value = spec.value(s, now)
+                if value is not None:
+                    family.add_metric(list(key), value)
 
-        yield target_info
-        yield target_up
-        yield target_labels
-        yield target_discovered_labels
-        yield target_relabel_dropped_labels
-        yield target_metrics
-        yield target_metrics_post_relabel
-        yield target_duration
-        yield target_series_added
-        yield target_last_error
-        yield target_age
-        yield target_interval
-        yield target_limit_ratio
+        yield info
+        for _, family in gauges:
+            yield family
 
-        dropped = self._fetch(
-            "dropped_targets", lambda _errors: collect_dropped_targets(self.client), {}, scrape_success, scrape_duration
-        )
-        dropped_family = GaugeMetricFamily(
+    def _collect_dropped_targets(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        dropped = sections.fetch("dropped_targets", lambda _errors: collect_dropped_targets(self.client), {})
+        family = GaugeMetricFamily(
             "prometheus_helper_dropped_targets",
             "Durch Relabeling verworfene Targets je Job",
             labels=["job"],
         )
         for job, count in dropped.items():
-            dropped_family.add_metric([job], count)
-        yield dropped_family
+            family.add_metric([job], count)
+        yield family
 
-        tsdb = self._fetch(
+    def _collect_tsdb(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        tsdb = sections.fetch(
             "tsdb",
             lambda _errors: collect_tsdb_status(self.client, top_n=self.top_n),
             TsdbStatus(None, None, None, [], [], []),
-            scrape_success,
-            scrape_duration,
         )
-
-        head_series = GaugeMetricFamily(
-            "prometheus_helper_tsdb_head_series", "Anzahl Serien im TSDB-Head"
+        yield _gauge("prometheus_helper_tsdb_head_series", "Anzahl Serien im TSDB-Head", tsdb.num_series)
+        yield _gauge(
+            "prometheus_helper_tsdb_head_label_pairs", "Anzahl Label-Paare im TSDB-Head", tsdb.num_label_pairs
         )
-        head_label_pairs = GaugeMetricFamily(
-            "prometheus_helper_tsdb_head_label_pairs", "Anzahl Label-Paare im TSDB-Head"
-        )
-        head_chunks = GaugeMetricFamily(
-            "prometheus_helper_tsdb_head_chunks", "Anzahl Chunks im TSDB-Head"
-        )
-        if tsdb.num_series is not None:
-            head_series.add_metric([], tsdb.num_series)
-        if tsdb.num_label_pairs is not None:
-            head_label_pairs.add_metric([], tsdb.num_label_pairs)
-        if tsdb.chunk_count is not None:
-            head_chunks.add_metric([], tsdb.chunk_count)
-        yield head_series
-        yield head_label_pairs
-        yield head_chunks
-
-        def top_metric_family(name: str, help_text: str, entries) -> GaugeMetricFamily:
-            family = GaugeMetricFamily(name, help_text, labels=["name"])
-            for entry in entries:
-                try:
-                    value = float(entry.value)
-                except (TypeError, ValueError):
-                    continue
-                family.add_metric([entry.name], value)
-            return family
-
-        yield top_metric_family(
+        yield _gauge("prometheus_helper_tsdb_head_chunks", "Anzahl Chunks im TSDB-Head", tsdb.chunk_count)
+        yield _top_entries_gauge(
             "prometheus_helper_tsdb_series_count_by_metric_name",
             "Top-Metriken nach Serienanzahl",
             tsdb.top_series_by_metric,
         )
-        yield top_metric_family(
+        yield _top_entries_gauge(
             "prometheus_helper_tsdb_label_value_count_by_label_name",
             "Top-Labels nach Anzahl unterschiedlicher Werte (Cardinality)",
             tsdb.top_label_value_count,
         )
-        yield top_metric_family(
+        yield _top_entries_gauge(
             "prometheus_helper_tsdb_memory_bytes_by_label_name",
             "Top-Labels nach Speicherverbrauch in Bytes",
             tsdb.top_memory_by_label,
         )
 
-        runtime = self._fetch(
+    def _collect_runtime(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        runtime = sections.fetch(
             "runtime",
             lambda _errors: collect_runtime_status(self.client),
             RuntimeStatus(None, None, None, None, None, None),
-            scrape_success,
-            scrape_duration,
         )
-
-        start_time = GaugeMetricFamily(
+        start_time = parse_timestamp(runtime.start_time)
+        yield _gauge(
             "prometheus_helper_runtime_start_time_seconds",
             "Startzeitpunkt des Prometheus-Prozesses als Unix-Timestamp (Uptime: time() - Wert)",
+            None if start_time is None else start_time.timestamp(),
         )
-        start_time_value = parse_timestamp(runtime.start_time)
-        if start_time_value is not None:
-            start_time.add_metric([], start_time_value.timestamp())
-        yield start_time
-
-        reload_success = GaugeMetricFamily(
+        reload_success = runtime.reload_config_success
+        yield _gauge(
             "prometheus_helper_runtime_reload_config_success",
             "1 wenn der letzte Config-Reload erfolgreich war, sonst 0",
+            None if reload_success is None else float(bool(reload_success)),
         )
-        if runtime.reload_config_success is not None:
-            reload_success.add_metric([], 1.0 if runtime.reload_config_success else 0.0)
-        yield reload_success
-
-        goroutines = GaugeMetricFamily(
+        yield _gauge(
             "prometheus_helper_runtime_goroutines",
             "Anzahl laufender Goroutinen im Prometheus-Prozess",
+            runtime.goroutine_count,
         )
-        if runtime.goroutine_count is not None:
-            goroutines.add_metric([], runtime.goroutine_count)
-        yield goroutines
-
-        corruptions = GaugeMetricFamily(
+        yield _gauge(
             # Kein _total-Suffix: der Wert ist ein Gauge, kein Counter
             "prometheus_helper_runtime_corruptions",
             "Anzahl erkannter WAL-/Storage-Korruptionen (corruptionCount)",
+            runtime.corruption_count,
         )
-        if runtime.corruption_count is not None:
-            corruptions.add_metric([], runtime.corruption_count)
-        yield corruptions
-
-        retention_seconds = GaugeMetricFamily(
+        yield _gauge(
             "prometheus_helper_runtime_storage_retention_seconds",
             "Konfigurierte Storage-Retention in Sekunden",
+            parse_duration_to_seconds(runtime.storage_retention or ""),
         )
-        retention_value = parse_duration_to_seconds(runtime.storage_retention or "")
-        if retention_value is not None:
-            retention_seconds.add_metric([], retention_value)
-        yield retention_seconds
 
-        yield from self._collect_server_state(scrape_success, scrape_duration)
-        yield scrape_success
-        yield scrape_duration
-
-    def _collect_server_state(self, scrape_success: GaugeMetricFamily, scrape_duration: GaugeMetricFamily):
-        rules = self._fetch(
-            "rules", lambda _errors: collect_rules(self.client), [], scrape_success, scrape_duration
+    def _collect_rules(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        rules = sections.fetch("rules", lambda _errors: collect_rules(self.client), [])
+        yield _gauge(
+            "prometheus_helper_rules_failing", "Regeln mit health=err", sum(len(g.failing) for g in rules)
         )
-        failing = GaugeMetricFamily("prometheus_helper_rules_failing", "Regeln mit health=err")
-        slow = GaugeMetricFamily(
-            "prometheus_helper_rule_groups_slow", "Regelgruppen, deren Auswertung laenger als das Intervall dauert"
+        yield _gauge(
+            "prometheus_helper_rule_groups_slow",
+            "Regelgruppen, deren Auswertung laenger als das Intervall dauert",
+            sum(1 for g in rules if g.is_slow),
         )
-        failing.add_metric([], sum(len(g.failing) for g in rules))
-        slow.add_metric([], sum(1 for g in rules if g.is_slow))
-        yield failing
-        yield slow
 
-        alerts = self._fetch(
-            "alerts",
-            lambda _errors: collect_alerts(self.client),
-            AlertsStatus([], 0, None, None),
-            scrape_success,
-            scrape_duration,
+    def _collect_alerts(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        alerts = sections.fetch(
+            "alerts", lambda _errors: collect_alerts(self.client), AlertsStatus([], 0, None, None)
         )
         alert_family = GaugeMetricFamily(
             "prometheus_helper_alerts", "Alerts nach Zustand (ohne Watchdog)", labels=["state"]
@@ -392,36 +349,26 @@ class PrometheusHelperCollector:
             alertmanagers.add_metric(["dropped"], alerts.dropped_alertmanagers or 0)
         yield alertmanagers
 
-        values = self._fetch(
-            "self",
-            lambda errors: collect_self_metrics(self.client, errors),
-            {},
-            scrape_success,
-            scrape_duration,
-        )
+    def _collect_self_metrics(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        values = sections.fetch("self", lambda errors: collect_self_metrics(self.client, errors), {})
         for query in SELF_QUERIES:
-            family = GaugeMetricFamily(f"prometheus_helper_{query.key}", query.label)
-            value = values.get(query.key)
-            if value is not None:
-                family.add_metric([], value)
-            yield family
+            yield _gauge(f"prometheus_helper_{query.key}", query.label, values.get(query.key))
 
-        build = self._fetch(
-            "build", lambda _errors: collect_build_status(self.client), None, scrape_success, scrape_duration
-        )
-        server_info = GaugeMetricFamily(
+    def _collect_server_status(self, sections: SectionMetrics) -> Iterator[GaugeMetricFamily]:
+        server = sections.fetch("build", lambda _errors: collect_server_status(self.client), None)
+        info = GaugeMetricFamily(
             "prometheus_helper_server_info", "Version des Prometheus-Servers, Wert immer 1", labels=["version"]
         )
-        replay = GaugeMetricFamily(
-            "prometheus_helper_wal_replay_progress", "Fortschritt des WAL-Replays (1 = abgeschlossen)"
+        progress = None
+        if server is not None:
+            if server.version:
+                info.add_metric([server.version], 1.0)
+            if server.wal_replay_current is not None and server.wal_replay_max:
+                progress = min(1.0, server.wal_replay_current / server.wal_replay_max)
+        yield info
+        yield _gauge(
+            "prometheus_helper_wal_replay_progress", "Fortschritt des WAL-Replays (1 = abgeschlossen)", progress
         )
-        if build is not None:
-            if build.version:
-                server_info.add_metric([build.version], 1.0)
-            if build.wal_replay_current is not None and build.wal_replay_max:
-                replay.add_metric([], min(1.0, build.wal_replay_current / build.wal_replay_max))
-        yield server_info
-        yield replay
 
 
 class CachingCollector:
@@ -512,16 +459,6 @@ def start_server(port: int, addr: str, app) -> ThreadingWSGIServer:
     httpd = make_server(str(sockaddr[0]), port, app, Server, handler_class=_SilentHandler)
     threading.Thread(target=httpd.serve_forever, name="prometheus-helper-http", daemon=True).start()
     return httpd
-
-
-def non_negative_float(value: str) -> float:
-    try:
-        number = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"keine Zahl: {value!r}") from exc
-    if number < 0:
-        raise argparse.ArgumentTypeError(f"darf nicht negativ sein: {value!r}")
-    return number
 
 
 def main() -> None:

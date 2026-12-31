@@ -2,7 +2,7 @@
 
 > Kommandozeilen-Tool und Metrik-Endpunkt, die den Status eines Prometheus-Servers und seiner Scrape-Targets abfragen und Cardinality-Probleme sichtbar machen.
 
-Das Repo enthält drei Skripte. `main.py` gibt einmalig einen Report aus. Er enthält Targets mit Metrik- und Labelanzahl, auffällige Targets über dem Median, TSDB-Übersicht, Runtime-Info, Regeln, Alerts und Eigenmetriken. `server.py` stellt dieselben Werte dauerhaft als Prometheus-Metriken bereit. `spring-client.py` analysiert den Endpunkt `/actuator/prometheus` einer Spring-Boot-Anwendung auf Cardinality-Probleme.
+Das Repo enthält drei Skripte für Python 3.14. `main.py` gibt einmalig einen Report aus. Er enthält Targets mit Metrik- und Labelanzahl, auffällige Targets über dem Median, TSDB-Übersicht, Runtime-Info, Regeln, Alerts und Eigenmetriken. `server.py` stellt dieselben Werte dauerhaft als Prometheus-Metriken bereit. `spring-client.py` analysiert den Endpunkt `/actuator/prometheus` einer Spring-Boot-Anwendung auf Cardinality-Probleme.
 
 Die Konfiguration kommt aus Umgebungsvariablen oder einer `.env`, Pflicht ist `PROMETHEUS_URL`, optional sind `PROMETHEUS_USER`, `PROMETHEUS_PASSWORD`, `PROMETHEUS_TOKEN`, `PROMETHEUS_VERIFY_SSL` und `PROMETHEUS_CA_BUNDLE`. Start mit `uv run main.py` oder `uv run server.py`, im Docker-Image startet `server.py` auf Port 9877. `server.py` kennt zusätzlich `--port`, `--bind` und `--refresh-interval` (Standard 30 Sekunden, 0 = live je Scrape).
 
